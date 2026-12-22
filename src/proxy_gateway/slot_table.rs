@@ -1,8 +1,6 @@
-use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
 use crate::db::{Database, PoolNodeRecord};
-use crate::secret::SecretString;
 use crate::urnetwork::tunnel::UpstreamProxySpec;
 
 #[derive(Debug, Clone)]
@@ -12,6 +10,8 @@ pub struct SlotEntry {
     pub node_id: i64,
     pub lane_id: String,
     pub state: String,
+    pub data_route_name: Option<String>,
+    pub edge_use_tls: bool,
     pub upstream: UpstreamProxySpec,
     pub exit_ip: String,
     pub exit_country: String,
@@ -37,7 +37,6 @@ impl SlotEntry {
         node: &PoolNodeRecord,
         slot: usize,
         port: u16,
-        control_proxy: Option<SecretString>,
     ) -> Self {
         Self {
             slot,
@@ -45,11 +44,14 @@ impl SlotEntry {
             node_id: node.id,
             lane_id: node.lane_id.clone(),
             state: node.state.clone(),
+            data_route_name: node.data_route_name.clone(),
+            edge_use_tls: node.edge_use_tls,
             upstream: UpstreamProxySpec {
                 proxy_host: node.proxy_host.clone(),
                 proxy_port: node.proxy_port,
+                use_tls: node.edge_use_tls,
                 auth_token: node.auth_token.clone(),
-                control_proxy,
+                data_proxy: node.data_proxy_url.clone(),
             },
             exit_ip: node.exit_ip.clone(),
             exit_country: node.exit_country.clone(),
@@ -140,11 +142,7 @@ impl SlotTable {
             .count()
     }
 
-    pub fn sync_from_db(
-        &self,
-        db: &Database,
-        lane_control_proxies: &HashMap<String, Option<SecretString>>,
-    ) {
+    pub fn sync_from_db(&self, db: &Database) {
         let Ok(nodes) = db.list_active_pool_nodes() else {
             return;
         };
@@ -154,12 +152,8 @@ impl SlotTable {
                 if slot >= 1 && slot <= self.target_watermark
                     && (node.state == "ready" || node.state == "suspected_down")
                 {
-                    let cp = lane_control_proxies
-                        .get(&node.lane_id)
-                        .cloned()
-                        .flatten();
                     let port = self.port_for_slot(slot);
-                    next[slot - 1] = Some(SlotEntry::from_pool_node(&node, slot, port, cp));
+                    next[slot - 1] = Some(SlotEntry::from_pool_node(&node, slot, port));
                 }
             }
         }

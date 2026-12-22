@@ -13,6 +13,11 @@ fn map_pool_node(row: &Row<'_>) -> rusqlite::Result<PoolNodeRecord> {
     let latency_raw: Option<i64> = row.get(17)?;
     let g_raw: Option<i64> = row.get(18)?;
     let x_raw: Option<i64> = row.get(19)?;
+    let edge_tls_raw: i32 = row.get(31)?;
+    let edge_http_raw: Option<i64> = row.get(32)?;
+    let edge_https_raw: Option<i64> = row.get(33)?;
+    let data_route_name: Option<String> = row.get(34)?;
+    let data_proxy_raw: Option<String> = row.get(35)?;
     Ok(PoolNodeRecord {
         id: row.get(0)?,
         slot_no: slot_raw.map(|s| s as usize),
@@ -23,6 +28,11 @@ fn map_pool_node(row: &Row<'_>) -> rusqlite::Result<PoolNodeRecord> {
         delivery_kind: row.get(6)?,
         proxy_host: row.get(9)?,
         proxy_port: port_raw as u16,
+        edge_use_tls: edge_tls_raw != 0,
+        edge_http_port: edge_http_raw.map(|v| v as u16),
+        edge_https_port: edge_https_raw.map(|v| v as u16),
+        data_route_name,
+        data_proxy_url: data_proxy_raw.filter(|s| !s.is_empty()).map(SecretString::new),
         auth_token: SecretString::new(token_raw),
         exit_ip: row.get(10)?,
         exit_country: row.get(11)?,
@@ -53,7 +63,8 @@ const SELECT_POOL_NODE_COLS: &str = "
     proxy_port, auth_token, proxy_host, exit_ip, exit_country, exit_region, exit_city,
     exit_isp, exit_org, exit_as, latency_ms, google_204_ms, x_200_ms, exit_proxy, exit_hosting,
     steady_mb_s, post_verdict, post_resi_prob, state, admitted_at, last_probed_at,
-    suspected_since, retired_at, retire_reason
+    suspected_since, retired_at, retire_reason,
+    edge_use_tls, edge_http_port, edge_https_port, data_route_name, data_proxy_url
 ";
 
 impl Database {
@@ -160,14 +171,16 @@ impl Database {
         tx.execute(
             "INSERT INTO pool_nodes (
                 slot_no, lane_id, provider_id, origin_attempt_id, proxy_client_id, delivery_kind,
-                proxy_host, proxy_port, auth_token, exit_ip, exit_country, exit_region, exit_city,
+                proxy_host, proxy_port, edge_use_tls, edge_http_port, edge_https_port,
+                data_route_name, data_proxy_url, auth_token, exit_ip, exit_country, exit_region, exit_city,
                 exit_isp, exit_org, exit_as, exit_proxy, exit_hosting, latency_ms, google_204_ms,
                 x_200_ms, steady_mb_s, post_verdict, post_resi_prob, state, admitted_at, last_probed_at
              ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6,
-                ?7, ?8, ?9, ?10, ?11, ?12, ?13,
-                ?14, ?15, ?16, ?17, ?18, ?19, ?20,
-                ?21, ?22, ?23, ?24, ?25, ?26, ?26
+                ?7, ?8, ?9, ?10, ?11,
+                ?12, ?13, ?14, ?15, ?16, ?17, ?18,
+                ?19, ?20, ?21, ?22, ?23, ?24, ?25,
+                ?26, ?27, ?28, ?29, ?30, ?31, ?31
              )",
             params![
                 slot_no,
@@ -178,6 +191,11 @@ impl Database {
                 node.delivery_kind,
                 node.proxy_host,
                 node.proxy_port as i64,
+                i32::from(node.edge_use_tls),
+                node.edge_http_port.map(|v| v as i64),
+                node.edge_https_port.map(|v| v as i64),
+                node.data_route_name,
+                node.data_proxy_url.as_ref().map(|s| s.expose()),
                 node.auth_token.expose(),
                 node.exit_ip,
                 node.exit_country,
@@ -291,6 +309,33 @@ impl Database {
                 params![node_id, latency_ms as i64, now],
             )?;
         }
+        Ok(())
+    }
+
+    pub fn update_node_data_route(
+        &self,
+        node_id: i64,
+        proxy_port: u16,
+        edge_use_tls: bool,
+        route_name: &str,
+        data_proxy_url: Option<&SecretString>,
+    ) -> Result<(), ResiPoolError> {
+        let conn = self.lock()?;
+        conn.execute(
+            "UPDATE pool_nodes
+             SET proxy_port = ?2,
+                 edge_use_tls = ?3,
+                 data_route_name = ?4,
+                 data_proxy_url = ?5
+             WHERE id = ?1",
+            params![
+                node_id,
+                proxy_port as i64,
+                i32::from(edge_use_tls),
+                route_name,
+                data_proxy_url.map(|s| s.expose()),
+            ],
+        )?;
         Ok(())
     }
 

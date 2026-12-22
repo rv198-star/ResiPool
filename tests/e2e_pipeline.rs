@@ -213,6 +213,7 @@ fn base_test_config(ur_base: String, ip_api_base: String, target_port: u16) -> C
         circuit_breaker: Default::default(),
         probe: Default::default(),
         verify: Default::default(),
+        data_plane: Default::default(),
         candidates: Default::default(),
         cooldown_hours: Default::default(),
         scorer: Default::default(),
@@ -301,6 +302,11 @@ async fn test_startup_reconcile_cleans_orphan_and_preserves_valid_node() {
             delivery_kind: "http_proxy".into(),
             proxy_host: "127.0.0.1".into(),
             proxy_port: 7124,
+            edge_use_tls: false,
+            edge_http_port: Some(7124),
+            edge_https_port: None,
+            data_route_name: Some("direct".into()),
+            data_proxy_url: None,
             auth_token: SecretString::new("tok_valid"),
             exit_ip: "136.61.22.225".into(),
             exit_country: "United States".into(),
@@ -967,6 +973,11 @@ async fn test_probe_suspected_down_then_confirm_removal_and_multi_lane_rotation(
                     delivery_kind: "http_proxy".into(),
                     proxy_host: "127.0.0.1".into(),
                     proxy_port: 7124,
+                    edge_use_tls: false,
+                    edge_http_port: Some(7124),
+                    edge_https_port: None,
+                    data_route_name: Some("direct".into()),
+                    data_proxy_url: None,
                     auth_token: SecretString::new("tok"),
                     exit_ip: format!("136.61.22.{}", 10 + idx),
                     exit_country: "United States".into(),
@@ -1075,6 +1086,11 @@ async fn test_probe_two_stage_removal_and_pool_depleted_webhook() {
             delivery_kind: "http_proxy".into(),
             proxy_host: "127.0.0.1".into(),
             proxy_port: edge_port,
+            edge_use_tls: false,
+            edge_http_port: Some(edge_port),
+            edge_https_port: None,
+            data_route_name: Some("direct".into()),
+            data_proxy_url: None,
             auth_token: SecretString::new("tok_probe"),
             exit_ip: "136.61.22.225".into(),
             exit_country: "United States".into(),
@@ -1121,4 +1137,240 @@ async fn test_probe_two_stage_removal_and_pool_depleted_webhook() {
     assert!(db.get_active_node_by_slot(1).unwrap().is_none());
     assert_eq!(slot_table.ready_count(), 0);
     assert_eq!(db.get_lane("lane-1").unwrap().unwrap().state, "idle");
+}
+
+/// Starts a simple HTTP CONNECT forward proxy (simulating a Mihomo Hy2 relay listener).
+async fn start_mock_relay_proxy(
+    alive_flag: Arc<Mutex<bool>>,
+    seen_hits: Arc<Mutex<usize>>,
+    delay_ms: u64,
+) -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut client, _)) = listener.accept().await else {
+                break;
+            };
+            let alive = alive_flag.clone();
+            let hits = seen_hits.clone();
+            tokio::spawn(async move {
+                if !*alive.lock().unwrap() {
+                    let _ = client
+                        .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+                        .await;
+                    return;
+                }
+                let mut data = Vec::new();
+                let mut tmp = [0u8; 2048];
+                loop {
+                    let Ok(n) = client.read(&mut tmp).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    data.extend_from_slice(&tmp[..n]);
+                    if data.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let head = String::from_utf8_lossy(&data);
+                let target = head
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or("");
+                if delay_ms > 0 {
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                }
+                *hits.lock().unwrap() += 1;
+                let Ok(mut upstream) = TcpStream::connect(target).await else {
+                    let _ = client
+                        .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+                        .await;
+                    return;
+                };
+                let _ = client
+                    .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                    .await;
+                let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+            });
+        }
+    });
+    port
+}
+
+#[tokio::test]
+async fn test_data_plane_falls_back_from_broken_direct_to_best_relay_and_probe_failover() {
+    let ur_mock = MockServer::start().await;
+    let ip_mock = MockServer::start().await;
+
+    let ip_slot = Arc::new(Mutex::new("136.61.22.225".to_string()));
+    let speed_slot = Arc::new(Mutex::new(2_500_000usize));
+    let target_port = start_mock_target_server(ip_slot.clone(), speed_slot.clone()).await;
+
+    let mut behaviors = HashMap::new();
+    behaviors.insert("tok_relay_node".to_string(), ("136.61.22.225".to_string(), 2_500_000));
+    let edge_alive = Arc::new(Mutex::new(true));
+    let edge_port = start_mock_urnetwork_edge(
+        Arc::new(behaviors),
+        ip_slot,
+        speed_slot,
+        Arc::new(Mutex::new(Vec::new())),
+        edge_alive,
+    )
+    .await;
+
+    // Two relays: "slow-relay" (alive, 120ms latency) and "fast-relay" (alive, 0ms latency),
+    // plus "dead-relay" (returns 502). Direct points to a closed dead port so direct MUST fail!
+    let dead_direct_port = {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let dead_relay_alive = Arc::new(Mutex::new(false));
+    let dead_relay_port = start_mock_relay_proxy(dead_relay_alive, Arc::new(Mutex::new(0)), 0).await;
+    let slow_relay_alive = Arc::new(Mutex::new(true));
+    let slow_relay_hits = Arc::new(Mutex::new(0usize));
+    let slow_relay_port = start_mock_relay_proxy(slow_relay_alive, slow_relay_hits.clone(), 120).await;
+    let fast_relay_alive = Arc::new(Mutex::new(true));
+    let fast_relay_hits = Arc::new(Mutex::new(0usize));
+    let fast_relay_port = start_mock_relay_proxy(fast_relay_alive.clone(), fast_relay_hits.clone(), 0).await;
+
+    // Note: URnetwork edge listens on edge_port (http), while direct https_proxy_port is dead_direct_port!
+    Mock::given(method("POST"))
+        .and(path("/network/find-provider-locations"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "locations": [{
+                "location_id": "loc-ral", "country_code": "US", "location_type": "city",
+                "city": "Raleigh", "region": "North Carolina", "provider_count": 1
+            }]
+        })))
+        .mount(&ur_mock)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/network/find-providers2"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "providers": [{
+                "client_id": "prov-r1", "estimated_bytes_per_second": 3000000, "tier": 1,
+                "location": {"city": "Raleigh", "region": "North Carolina", "country_code": "US"}
+            }]
+        })))
+        .mount(&ur_mock)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/network/auth-client"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "client_id": "pc-r1",
+            "proxy_config_result": {
+                "auth_token": "tok_relay_node",
+                "proxy_host": "127.0.0.1",
+                "http_proxy_port": edge_port,
+                "https_proxy_port": dead_direct_port
+            }
+        })))
+        .mount(&ur_mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/json/136.61.22.225"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "status": "success", "country": "United States", "regionName": "North Carolina",
+            "city": "Raleigh", "isp": "Google Fiber Inc.", "org": "Google Fiber Inc",
+            "as": "AS16591 Google Fiber Inc.", "proxy": false, "hosting": false, "query": "136.61.22.225"
+        })))
+        .mount(&ip_mock)
+        .await;
+
+    let mut cfg = base_test_config(ur_mock.uri(), ip_mock.uri(), target_port);
+    cfg.data_plane.prefer_direct = true;
+    cfg.data_plane.direct_use_https_proxy = true;
+    cfg.data_plane.benchmark_rounds = 2;
+    cfg.data_plane.probe_timeout_secs = 5;
+    cfg.data_plane.relays = vec![
+        resipool::config::RelayConfig {
+            name: "dead-relay".into(),
+            proxy: format!("http://127.0.0.1:{dead_relay_port}"),
+            use_tls: false,
+        },
+        resipool::config::RelayConfig {
+            name: "slow-relay".into(),
+            proxy: format!("http://127.0.0.1:{slow_relay_port}"),
+            use_tls: false,
+        },
+        resipool::config::RelayConfig {
+            name: "fast-relay".into(),
+            proxy: format!("http://127.0.0.1:{fast_relay_port}"),
+            use_tls: false,
+        },
+    ];
+    let cfg = Arc::new(cfg);
+
+    let db = Database::open_in_memory().unwrap();
+    let lanes = vec![ResolvedLane {
+        lane_id: "lane-1".into(),
+        label: "acc-1".into(),
+        cred_source: "test".into(),
+        api_key: SecretString::new("urn_test_key"),
+        enabled: true,
+        // Deliberately unreachable control proxy for API? No, API uses mock ur_mock.
+        control_proxy: None,
+    }];
+    let slot_table = SlotTable::new(1, 18001);
+    let coord = Coordinator::new(
+        cfg.clone(),
+        lanes,
+        db.clone(),
+        slot_table.clone(),
+        Arc::new(IpApiClient::new(ip_mock.uri())),
+        ResilientScorer::from_config(&cfg, db.clone()),
+        NotifierManager::from_config(&cfg.notify, db.clone()),
+    )
+    .unwrap();
+
+    let admitted = coord.run_screening_round(None).await.unwrap();
+    assert_eq!(admitted, 1);
+
+    let node = db.get_active_node_by_slot(1).unwrap().unwrap();
+    assert_eq!(
+        node.data_route_name.as_deref(),
+        Some("fast-relay"),
+        "should select fastest/highest-score healthy relay after direct failed"
+    );
+    assert!(!node.edge_use_tls);
+    assert_eq!(node.proxy_port, edge_port);
+    assert_eq!(node.edge_https_port, Some(dead_direct_port));
+
+    // Verify REST API exposes route name ("fast-relay") but NOT the internal proxy URL!
+    let (cmd_tx, _cmd_rx) = mpsc::channel(4);
+    let router = build_router(ApiState {
+        cfg: cfg.clone(),
+        db: db.clone(),
+        slot_table: slot_table.clone(),
+        cmd_tx,
+        api_token: None,
+    });
+    let resp = router
+        .oneshot(Request::builder().uri("/api/v1/proxies/1").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let body = String::from_utf8(axum::body::to_bytes(resp.into_body(), 65536).await.unwrap().to_vec()).unwrap();
+    let val: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(val["data_route"], "fast-relay");
+    assert_eq!(val["edge_tls"], false);
+    assert!(!body.contains(&format!(":{fast_relay_port}")), "must not leak internal relay URL");
+
+    // Simulate fast-relay outage -> probe MUST seamlessly fail over to slow-relay without killing the node!
+    *fast_relay_alive.lock().unwrap() = false;
+    let probe_msg = coord.run_probe_cycle(Some(1), false).await.unwrap();
+    assert!(probe_msg.contains("removed=0"), "probe should fail over, not remove: {probe_msg}");
+
+    let node_after = db.get_active_node_by_slot(1).unwrap().unwrap();
+    assert_eq!(node_after.state, "ready");
+    assert_eq!(node_after.data_route_name.as_deref(), Some("slow-relay"));
+    assert_eq!(
+        slot_table.get(1).unwrap().data_route_name.as_deref(),
+        Some("slow-relay")
+    );
 }

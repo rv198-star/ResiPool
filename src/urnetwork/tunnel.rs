@@ -12,12 +12,21 @@ use url::Url;
 
 use crate::secret::SecretString;
 
+pub trait AsyncIo: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> AsyncIo for T {}
+
+pub type ProxyStream = Box<dyn AsyncIo>;
+
 #[derive(Debug, Clone)]
 pub struct UpstreamProxySpec {
     pub proxy_host: String,
     pub proxy_port: u16,
+    /// When true, wrap the connection to the URnetwork edge in TLS (`https_proxy_port`).
+    pub use_tls: bool,
     pub auth_token: SecretString,
-    pub control_proxy: Option<SecretString>,
+    /// Optional chained relay proxy (`http://` or `socks5h://`) used ONLY for the data plane.
+    /// `None` connects directly to the URnetwork edge.
+    pub data_proxy: Option<SecretString>,
 }
 
 #[derive(Debug)]
@@ -81,24 +90,39 @@ fn tls_connector() -> TlsConnector {
     TlsConnector::from(cfg.clone())
 }
 
-/// Opens a raw TCP stream tunneled through the URnetwork HTTP CONNECT proxy
-/// (optionally chained via a per-lane HTTP/SOCKS5 `control_proxy`) to `target_host:target_port`.
+/// Opens a stream tunneled through the URnetwork HTTP/HTTPS CONNECT proxy
+/// (optionally chained via a data-plane relay proxy) to `target_host:target_port`.
 pub async fn open_upstream_connect_tunnel(
     spec: &UpstreamProxySpec,
     target_host: &str,
     target_port: u16,
     timeout: Duration,
-) -> Result<TcpStream, TunnelError> {
-    let mut stream = if let Some(cp) = &spec.control_proxy {
-        open_via_control_proxy(cp.expose(), &spec.proxy_host, spec.proxy_port, timeout).await?
+) -> Result<ProxyStream, TunnelError> {
+    let tcp = if let Some(dp) = &spec.data_proxy {
+        open_via_hop_proxy(dp.expose(), &spec.proxy_host, spec.proxy_port, timeout).await?
     } else {
-        tokio::time::timeout(timeout, TcpStream::connect((spec.proxy_host.as_str(), spec.proxy_port)))
-            .await
-            .map_err(|_| TunnelError::ProviderOrTimeout("connect to proxy edge timed out".into()))?
-            .map_err(|e| TunnelError::Transport(format!("connect to proxy edge failed: {e}")))?
+        tokio::time::timeout(
+            timeout,
+            TcpStream::connect((spec.proxy_host.as_str(), spec.proxy_port)),
+        )
+        .await
+        .map_err(|_| TunnelError::ProviderOrTimeout("connect to proxy edge timed out".into()))?
+        .map_err(|e| TunnelError::Transport(format!("connect to proxy edge failed: {e}")))?
     };
 
-    let _ = stream.set_nodelay(true);
+    let _ = tcp.set_nodelay(true);
+
+    let mut stream: ProxyStream = if spec.use_tls {
+        let server_name = ServerName::try_from(spec.proxy_host.clone())
+            .map_err(|e| TunnelError::Transport(format!("invalid edge TLS SNI {}: {e}", spec.proxy_host)))?;
+        let tls = tokio::time::timeout(timeout, tls_connector().connect(server_name, tcp))
+            .await
+            .map_err(|_| TunnelError::ProviderOrTimeout("proxy edge TLS handshake timed out".into()))?
+            .map_err(|e| TunnelError::Transport(format!("proxy edge TLS handshake failed: {e}")))?;
+        Box::new(tls)
+    } else {
+        Box::new(tcp)
+    };
 
     // Send HTTP CONNECT with Basic base64("{auth_token}:x")
     let creds = format!("{}:x", spec.auth_token.expose());
@@ -136,25 +160,25 @@ pub async fn open_upstream_connect_tunnel(
     Ok(stream)
 }
 
-async fn open_via_control_proxy(
+async fn open_via_hop_proxy(
     proxy_url: &str,
     dest_host: &str,
     dest_port: u16,
     timeout: Duration,
 ) -> Result<TcpStream, TunnelError> {
     let parsed = Url::parse(proxy_url)
-        .map_err(|e| TunnelError::Transport(format!("invalid control_proxy URL: {e}")))?;
+        .map_err(|e| TunnelError::Transport(format!("invalid data_proxy URL: {e}")))?;
     let host = parsed
         .host_str()
-        .ok_or_else(|| TunnelError::Transport("control_proxy missing host".into()))?;
+        .ok_or_else(|| TunnelError::Transport("data_proxy missing host".into()))?;
     let port = parsed
         .port_or_known_default()
-        .ok_or_else(|| TunnelError::Transport("control_proxy missing port".into()))?;
+        .ok_or_else(|| TunnelError::Transport("data_proxy missing port".into()))?;
 
     let mut stream = tokio::time::timeout(timeout, TcpStream::connect((host, port)))
         .await
-        .map_err(|_| TunnelError::Transport("control_proxy connect timed out".into()))?
-        .map_err(|e| TunnelError::Transport(format!("control_proxy connect failed: {e}")))?;
+        .map_err(|_| TunnelError::Transport("data_proxy connect timed out".into()))?
+        .map_err(|e| TunnelError::Transport(format!("data_proxy connect failed: {e}")))?;
 
     match parsed.scheme() {
         "http" => {
@@ -170,13 +194,13 @@ async fn open_via_control_proxy(
             );
             tokio::time::timeout(timeout, stream.write_all(req.as_bytes()))
                 .await
-                .map_err(|_| TunnelError::Transport("control_proxy CONNECT write timeout".into()))?
-                .map_err(|e| TunnelError::Transport(format!("control_proxy CONNECT write: {e}")))?;
+                .map_err(|_| TunnelError::Transport("data_proxy CONNECT write timeout".into()))?
+                .map_err(|e| TunnelError::Transport(format!("data_proxy CONNECT write: {e}")))?;
             let (head, leftover) = read_http_head(&mut stream, timeout).await?;
             let status = parse_status_code(head.lines().next().unwrap_or(""));
             if status != 200 || !leftover.is_empty() {
                 return Err(TunnelError::Transport(format!(
-                    "control_proxy HTTP CONNECT failed: status={status}"
+                    "data_proxy HTTP CONNECT failed: status={status}"
                 )));
             }
             Ok(stream)
@@ -190,15 +214,15 @@ async fn open_via_control_proxy(
             };
             tokio::time::timeout(timeout, stream.write_all(&greeting))
                 .await
-                .map_err(|_| TunnelError::Transport("control_proxy socks5 greeting timeout".into()))?
-                .map_err(|e| TunnelError::Transport(format!("control_proxy socks5 write: {e}")))?;
+                .map_err(|_| TunnelError::Transport("data_proxy socks5 greeting timeout".into()))?
+                .map_err(|e| TunnelError::Transport(format!("data_proxy socks5 write: {e}")))?;
             let mut resp = [0u8; 2];
             tokio::time::timeout(timeout, stream.read_exact(&mut resp))
                 .await
-                .map_err(|_| TunnelError::Transport("control_proxy socks5 greeting read timeout".into()))?
-                .map_err(|e| TunnelError::Transport(format!("control_proxy socks5 read: {e}")))?;
+                .map_err(|_| TunnelError::Transport("data_proxy socks5 greeting read timeout".into()))?
+                .map_err(|e| TunnelError::Transport(format!("data_proxy socks5 read: {e}")))?;
             if resp[0] != 0x05 {
-                return Err(TunnelError::Transport("control_proxy bad socks5 version".into()));
+                return Err(TunnelError::Transport("data_proxy bad socks5 version".into()));
             }
             if resp[1] == 0x02 {
                 let u = parsed.username().as_bytes();
@@ -219,10 +243,10 @@ async fn open_via_control_proxy(
                     .await
                     .map_err(|e| TunnelError::Transport(format!("socks5 auth read: {e}")))?;
                 if auth_r[1] != 0x00 {
-                    return Err(TunnelError::Transport("control_proxy socks5 auth failed".into()));
+                    return Err(TunnelError::Transport("data_proxy socks5 auth failed".into()));
                 }
             } else if resp[1] != 0x00 {
-                return Err(TunnelError::Transport("control_proxy socks5 method rejected".into()));
+                return Err(TunnelError::Transport("data_proxy socks5 method rejected".into()));
             }
 
             let h = dest_host.as_bytes();
@@ -238,11 +262,11 @@ async fn open_via_control_proxy(
             let mut head = [0u8; 4];
             tokio::time::timeout(timeout, stream.read_exact(&mut head))
                 .await
-                .map_err(|_| TunnelError::Transport("control_proxy socks5 connect timeout".into()))?
+                .map_err(|_| TunnelError::Transport("data_proxy socks5 connect timeout".into()))?
                 .map_err(|e| TunnelError::Transport(format!("socks5 connect read: {e}")))?;
             if head[0] != 0x05 || head[1] != 0x00 {
                 return Err(TunnelError::Transport(format!(
-                    "control_proxy socks5 connect failed: rep={}",
+                    "data_proxy socks5 connect failed: rep={}",
                     head[1]
                 )));
             }
@@ -261,12 +285,12 @@ async fn open_via_control_proxy(
                     let mut b = [0u8; 18];
                     stream.read_exact(&mut b).await.map_err(|e| TunnelError::Transport(e.to_string()))?;
                 }
-                _ => return Err(TunnelError::Transport("control_proxy invalid socks5 atyp".into())),
+                _ => return Err(TunnelError::Transport("data_proxy invalid socks5 atyp".into())),
             }
             Ok(stream)
         }
         other => Err(TunnelError::Transport(format!(
-            "unsupported control_proxy scheme: {other}"
+            "unsupported data_proxy scheme: {other}"
         ))),
     }
 }

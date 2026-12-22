@@ -60,6 +60,29 @@ fn configure_connection(conn: &Connection) -> Result<(), ResiPoolError> {
          PRAGMA busy_timeout = 5000;",
     )?;
     conn.execute_batch(INIT_SQL)?;
+    ensure_pool_node_route_columns(conn)?;
+    Ok(())
+}
+
+fn ensure_pool_node_route_columns(conn: &Connection) -> Result<(), ResiPoolError> {
+    let mut stmt = conn.prepare("PRAGMA table_info(pool_nodes)")?;
+    let cols: std::collections::HashSet<String> = stmt
+        .query_map([], |r| r.get::<_, String>(1))?
+        .collect::<Result<_, _>>()?;
+    drop(stmt);
+
+    let additions = [
+        ("edge_use_tls", "INTEGER NOT NULL DEFAULT 0"),
+        ("edge_http_port", "INTEGER"),
+        ("edge_https_port", "INTEGER"),
+        ("data_route_name", "TEXT"),
+        ("data_proxy_url", "TEXT"),
+    ];
+    for (name, spec) in additions {
+        if !cols.contains(name) {
+            conn.execute(&format!("ALTER TABLE pool_nodes ADD COLUMN {name} {spec}"), [])?;
+        }
+    }
     Ok(())
 }
 
@@ -150,6 +173,11 @@ pub struct NewPoolNode {
     pub delivery_kind: String,
     pub proxy_host: String,
     pub proxy_port: u16,
+    pub edge_use_tls: bool,
+    pub edge_http_port: Option<u16>,
+    pub edge_https_port: Option<u16>,
+    pub data_route_name: Option<String>,
+    pub data_proxy_url: Option<SecretString>,
     pub auth_token: SecretString,
     pub exit_ip: String,
     pub exit_country: String,
@@ -180,6 +208,11 @@ pub struct PoolNodeRecord {
     pub delivery_kind: String,
     pub proxy_host: String,
     pub proxy_port: u16,
+    pub edge_use_tls: bool,
+    pub edge_http_port: Option<u16>,
+    pub edge_https_port: Option<u16>,
+    pub data_route_name: Option<String>,
+    pub data_proxy_url: Option<SecretString>,
     pub auth_token: SecretString,
     pub exit_ip: String,
     pub exit_country: String,

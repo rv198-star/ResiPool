@@ -27,6 +27,7 @@ async fn live_readonly_urnetwork_candidates_to_magpie_decisions_api() {
         circuit_breaker: Default::default(),
         probe: Default::default(),
         verify: Default::default(),
+        data_plane: Default::default(),
         candidates: CandidatesConfig {
             states: vec!["North Carolina".into()],
             national_fetch_rounds: 0,

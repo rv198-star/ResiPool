@@ -18,14 +18,13 @@ use crate::intel::IpIntelProvider;
 use crate::notify::{AlertEvent, AlertSeverity, NotifierManager};
 use crate::pipeline::candidate::generate_candidates;
 use crate::pipeline::prober::{probe_pool_node, ProbeOutcome};
-use crate::pipeline::verifier::{verify_pinned_proxy, VerifyOutcome};
+use crate::pipeline::verifier::{build_data_routes, verify_pinned_proxy, VerifyOutcome};
 use crate::proxy_gateway::slot_table::SlotTable;
 use crate::scorer::{
     CandidateFeature, HistoricalStats, PostVerdict, PreScoreAction, PreScoreResult, ResilientScorer,
 };
 use crate::secret::SecretString;
 use crate::urnetwork::client::UrNetworkClient;
-use crate::urnetwork::tunnel::UpstreamProxySpec;
 
 #[derive(Clone)]
 pub struct Coordinator {
@@ -86,8 +85,7 @@ impl Coordinator {
     }
 
     pub fn sync_slot_table_and_delivery(&self) {
-        self.slot_table
-            .sync_from_db(&self.db, &self.lane_control_proxies);
+        self.slot_table.sync_from_db(&self.db);
         if let Err(e) = write_delivery_files(&self.cfg, &self.slot_table) {
             tracing::warn!(error = %e, "failed writing optional delivery files");
         }
@@ -405,10 +403,11 @@ impl Coordinator {
             let proxy_cfg = auth_resp.proxy_config_result.as_ref();
             let token_opt = proxy_cfg.and_then(|p| p.auth_token.clone()).filter(|s| !s.is_empty());
             let host_opt = proxy_cfg.and_then(|p| p.proxy_host.clone()).filter(|s| !s.is_empty());
-            let port_opt = proxy_cfg.and_then(|p| p.http_proxy_port).filter(|p| *p > 0);
+            let http_port_opt = proxy_cfg.and_then(|p| p.http_proxy_port).filter(|p| *p > 0);
+            let https_port_opt = proxy_cfg.and_then(|p| p.https_proxy_port).filter(|p| *p > 0);
 
-            let (Some(auth_token_raw), Some(proxy_host), Some(proxy_port)) =
-                (token_opt, host_opt, port_opt)
+            let (Some(auth_token_raw), Some(proxy_host), Some(http_port)) =
+                (token_opt, host_opt, http_port_opt)
             else {
                 let _ = client.remove_client(&proxy_client_id).await;
                 let _ = self.db.set_provider_cooldown(
@@ -420,18 +419,21 @@ impl Coordinator {
             };
 
             let auth_token = SecretString::new(auth_token_raw);
-            let spec = UpstreamProxySpec {
-                proxy_host: proxy_host.clone(),
-                proxy_port,
-                auth_token: auth_token.clone(),
-                control_proxy: control_proxy.clone(),
-            };
+            let routes = build_data_routes(
+                &proxy_host,
+                http_port,
+                https_port_opt,
+                &auth_token,
+                control_proxy.as_ref(),
+                &self.cfg.data_plane,
+            );
 
-            // 2) Full real-world verification pipeline
+            // 2) Full real-world verification pipeline (direct-first HTTPS -> relay failover)
             let outcome = verify_pinned_proxy(
                 &cand,
-                &spec,
+                &routes,
                 &self.cfg.verify,
+                &self.cfg.data_plane,
                 &rules,
                 self.intel.as_ref(),
                 &self.scorer,
@@ -620,7 +622,12 @@ impl Coordinator {
                         proxy_client_id: proxy_client_id.clone(),
                         delivery_kind: "http_proxy".into(),
                         proxy_host,
-                        proxy_port,
+                        proxy_port: m.chosen_route.proxy_port,
+                        edge_use_tls: m.chosen_route.use_tls,
+                        edge_http_port: Some(http_port),
+                        edge_https_port: https_port_opt,
+                        data_route_name: Some(m.chosen_route.name.clone()),
+                        data_proxy_url: m.chosen_route.data_proxy_url.clone(),
                         auth_token,
                         exit_ip: m.exit_info.ip.clone(),
                         exit_country: m.exit_info.country.clone(),
@@ -654,6 +661,8 @@ impl Coordinator {
                                 city = ?admitted.exit_city,
                                 isp = ?admitted.exit_isp,
                                 steady_mb_s = ?admitted.steady_mb_s,
+                                data_route = ?admitted.data_route_name,
+                                edge_tls = admitted.edge_use_tls,
                                 "admitted verified US residential node into pool"
                             );
                             self.sync_slot_table_and_delivery();
@@ -756,11 +765,39 @@ impl Coordinator {
                 .cloned()
                 .flatten();
 
-            match probe_pool_node(&node, cp, &self.cfg.verify, &rules, self.intel.as_ref()).await {
+            match probe_pool_node(
+                &node,
+                cp,
+                &self.cfg.verify,
+                &self.cfg.data_plane,
+                &rules,
+                self.intel.as_ref(),
+            )
+            .await
+            {
                 ProbeOutcome::Healthy {
                     latency_ms,
                     new_exit,
+                    new_route,
                 } => {
+                    if let Some(nr) = new_route {
+                        tracing::info!(
+                            node_id = node.id,
+                            slot = ?node.slot_no,
+                            old_route = ?node.data_route_name,
+                            new_route = %nr.name,
+                            edge_tls = nr.use_tls,
+                            latency_ms,
+                            "probe failed over node to healthier data route"
+                        );
+                        let _ = self.db.update_node_data_route(
+                            node.id,
+                            nr.proxy_port,
+                            nr.use_tls,
+                            &nr.name,
+                            nr.data_proxy_url.as_ref(),
+                        );
+                    }
                     if node.state == "observe" {
                         match self
                             .db

@@ -60,6 +60,28 @@ min_speed_bytes_per_sec = 1000000
 require_google_204 = true
 require_x_200 = true
 
+[data_plane]
+# Try direct connection to URnetwork edge first (using https_proxy_port TLS wrapper).
+prefer_direct = true
+direct_use_https_proxy = true
+benchmark_rounds = 2
+direct_max_latency_ms = 3500
+probe_timeout_secs = 12
+fallback_to_control_proxy = false
+# Optional fallback relay pool (e.g. Hy2 listeners on local Mihomo):
+# [[data_plane.relays]]
+# name = "KR.OCI-KR-Hy2"
+# proxy = "http://192.168.5.20:10836"
+# [[data_plane.relays]]
+# name = "US.RN6-Hy2"
+# proxy = "http://192.168.5.20:10816"
+# [[data_plane.relays]]
+# name = "US.OCI-US6-Hy2"
+# proxy = "http://192.168.5.20:10837"
+# [[data_plane.relays]]
+# name = "DE.Stlaure-Hy2"
+# proxy = "http://192.168.5.20:10838"
+
 [candidates]
 small_city_max_provider_count = 6
 small_city_per_city_limit = 2

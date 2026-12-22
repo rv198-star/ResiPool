@@ -22,6 +22,8 @@ pub struct Config {
     #[serde(default)]
     pub verify: VerifyConfig,
     #[serde(default)]
+    pub data_plane: DataPlaneConfig,
+    #[serde(default)]
     pub candidates: CandidatesConfig,
     #[serde(default)]
     pub cooldown_hours: CooldownHoursConfig,
@@ -213,6 +215,48 @@ impl Default for VerifyConfig {
             require_x_200: true,
         }
     }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct DataPlaneConfig {
+    /// Try connecting directly to the URnetwork edge before falling back to relays.
+    pub prefer_direct: bool,
+    /// Use URnetwork `https_proxy_port` (outer TLS) for direct connections so plaintext CONNECT/SNI is not reset.
+    pub direct_use_https_proxy: bool,
+    /// Number of stability probe rounds (google_204 + x_200) per route during route selection.
+    pub benchmark_rounds: usize,
+    /// Direct latency threshold (ms). If direct exceeds this, fall back to benchmarking relays.
+    /// 0 means reuse `verify.max_latency_ms`.
+    pub direct_max_latency_ms: u64,
+    /// Per-request timeout (secs) for fast route probing before speed testing.
+    pub probe_timeout_secs: u64,
+    /// If true and no `[[data_plane.relays]]` are configured, allow falling back to the lane's `control_proxy`.
+    pub fallback_to_control_proxy: bool,
+    /// Ordered fallback relay pool (e.g. Hy2 listeners on a local Mihomo instance).
+    pub relays: Vec<RelayConfig>,
+}
+
+impl Default for DataPlaneConfig {
+    fn default() -> Self {
+        Self {
+            prefer_direct: true,
+            direct_use_https_proxy: true,
+            benchmark_rounds: 2,
+            direct_max_latency_ms: 3500,
+            probe_timeout_secs: 12,
+            fallback_to_control_proxy: false,
+            relays: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct RelayConfig {
+    pub name: String,
+    pub proxy: String,
+    #[serde(default)]
+    pub use_tls: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -528,6 +572,25 @@ impl Config {
             return Err(ResiPoolError::Config(
                 "scorer.batch_size must be between 1 and 130 (<= 400 questions per batch)".into(),
             ));
+        }
+        if self.data_plane.benchmark_rounds == 0 {
+            return Err(ResiPoolError::Config(
+                "data_plane.benchmark_rounds must be >= 1".into(),
+            ));
+        }
+        let mut relay_names = std::collections::HashSet::new();
+        for relay in &self.data_plane.relays {
+            if relay.name.trim().is_empty() || relay.proxy.trim().is_empty() {
+                return Err(ResiPoolError::Config(
+                    "data_plane.relays entries require non-empty name and proxy".into(),
+                ));
+            }
+            if !relay_names.insert(&relay.name) {
+                return Err(ResiPoolError::Config(format!(
+                    "duplicate data_plane relay name: {}",
+                    relay.name
+                )));
+            }
         }
         if self.lanes.is_empty() {
             return Err(ResiPoolError::Config(
