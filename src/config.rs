@@ -412,8 +412,8 @@ impl Default for ScorerConfig {
             dialect: DecisionDialect::OpenAiGa,
             timeout_secs: 20,
             batch_size: 50,
-            daily_max_calls: 20,
-            daily_max_input_tokens: 200_000,
+            daily_max_calls: 100,
+            daily_max_input_tokens: 2_000_000,
             max_chain_attempts: 3,
             skip_confidence_threshold: 0.75,
             models: vec![
