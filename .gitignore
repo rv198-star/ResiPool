@@ -1,0 +1,26 @@
+# Rust build artifacts
+/target/
+
+# Local secrets & environment (NEVER commit)
+.env
+.env.*
+!.env.example
+*.key
+*.secret
+credentials.json
+lanes/
+config/config.toml
+
+# Local runtime state & delivery files
+*.db
+*.db-wal
+*.db-shm
+delivery/
+data/
+logs/
+
+# OS / Editor
+.DS_Store
+*.swp
+.idea/
+.vscode/

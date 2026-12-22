@@ -1,0 +1,12 @@
+target/
+.git/
+.env
+.env.*
+lanes/
+data/
+delivery/
+*.db
+*.db-*
+*.key
+*.secret
+docs/

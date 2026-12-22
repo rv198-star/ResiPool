@@ -1,0 +1,25 @@
+services:
+  resipool:
+    build: .
+    image: resipool:latest
+    container_name: resipool
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      RESIPOOL_CONFIG: /config/config.toml
+      RESIPOOL_DATA_DIR: /data
+      RESIPOOL_PROXY_BIND_ADDR: "0.0.0.0"
+      RESIPOOL_PROXY_ADVERTISE_HOST: "127.0.0.1"
+      RESIPOOL_PROXY_PORT_BASE: "18001"
+      RESIPOOL_API_BIND_ADDR: "0.0.0.0"
+      RESIPOOL_API_PORT: "18080"
+    ports:
+      # REST status & control API
+      - "127.0.0.1:18080:18080"
+      # Local mixed HTTP/SOCKS5 proxy slots (adjust range to match target_watermark N)
+      - "127.0.0.1:18001-18005:18001-18005"
+    volumes:
+      - ./config/config.toml:/config/config.toml:ro
+      - ./lanes:/config/lanes:ro
+      - ./data:/data

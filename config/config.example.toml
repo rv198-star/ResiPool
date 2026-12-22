@@ -1,0 +1,121 @@
+[general]
+data_dir = "./data"
+target_watermark = 3
+max_observe_nodes = 1
+export_delivery_files = false
+delivery_dir = "./data/delivery"
+urnetwork_base_url = "https://api.bringyour.com"
+ip_intel_base_url = "http://ip-api.com"
+
+[proxy]
+bind_addr = "127.0.0.1"
+advertise_host = "127.0.0.1"
+port_base = 18001
+# auth_user = "resipool"
+# auth_pass_env = "RESIPOOL_PROXY_PASS"
+upstream_connect_timeout_secs = 20
+
+[api]
+bind_addr = "127.0.0.1"
+port = 18080
+# token_env = "RESIPOOL_API_TOKEN"
+
+[quota]
+max_concurrent_screening_lanes = 3
+lane_min_create_interval_secs = 60
+lane_create_jitter_secs = 20
+lane_daily_max_attempts = 20
+global_daily_max_attempts = 100
+empty_round_backoff_hours = 4
+empty_round_max_backoff_hours = 24
+rate_limit_backoff_minutes = 60
+lane_stagger_secs = 20
+
+[circuit_breaker]
+consecutive_transport_errors = 5
+cooldown_minutes = 60
+
+[probe]
+interval_hours = 4
+jitter_minutes = 20
+retry_delay_minutes = 30
+observe_recheck_minutes = 30
+
+[verify]
+allowed_countries = ["United States"]
+require_proxy_false = true
+require_hosting_false = true
+post_create_wait_secs = 3
+second_exit_wait_secs = 4
+connect_timeout_secs = 25
+request_timeout_secs = 40
+max_latency_ms = 5000
+ipify_url = "https://api.ipify.org?format=json"
+google_204_url = "https://www.google.com/generate_204"
+x_url = "https://x.com/"
+speed_test_url = "https://speed.cloudflare.com/__down?bytes=4000000"
+speed_test_timeout_secs = 45
+min_speed_test_bytes = 2000000
+min_speed_bytes_per_sec = 1000000
+require_google_204 = true
+require_x_200 = true
+
+[candidates]
+small_city_max_provider_count = 6
+small_city_per_city_limit = 2
+national_fetch_rounds = 3
+national_fetch_count = 100
+bw_sweetspot_min_bps = 1000000
+bw_sweetspot_max_bps = 15000000
+bw_low_penalty_bps = 750000
+bw_datacenter_penalty_bps = 40000000
+states = [
+  "North Carolina", "Florida", "Texas", "Utah", "Colorado",
+  "Georgia", "Ohio", "Michigan", "Minnesota", "Kansas",
+  "Alabama", "Pennsylvania", "Virginia", "Vermont", "Maine",
+  "Idaho", "Montana", "Oregon", "Arizona", "New Mexico",
+  "Nevada", "Illinois", "Missouri", "New Jersey", "Massachusetts",
+  "Washington", "California", "New York"
+]
+
+[cooldown_hours]
+hosting_or_proxy = 1440
+manual_retire = 720
+too_slow_or_unstable = 168
+no_exit = 24
+
+[scorer]
+mode = "decisions"
+base_url_env = "MAGPIE_BASE_URL"
+default_base_url = "https://magpie.72live.com"
+api_key_env = "MAGPIE_API_KEY"
+endpoint_path = "/v1/decisions"
+dialect = "openai-ga"
+timeout_secs = 20
+batch_size = 50
+daily_max_calls = 20
+daily_max_input_tokens = 200000
+max_chain_attempts = 3
+skip_confidence_threshold = 0.75
+models = [
+  "gemini-decision/gemini-decision-2",
+  "gpt-6-luna",
+  "typesafe/jev-latest",
+  "opencode-go/gemini-decision-2",
+  "opencode-go/gpt-6-luna-decision",
+  "opencode-go/jev-1.14"
+]
+
+[[lanes]]
+lane_id = "lane-1"
+label = "acc-1"
+cred_file = "./lanes/lane-1.json"
+# api_key_env = "URNETWORK_LANE1_API_KEY"
+enabled = true
+# control_proxy = "socks5h://user:pass@1.2.3.4:1080"
+
+[notify]
+dedup_minutes = 60
+# [[notify.channels]]
+# kind = "webhook"
+# url_env = "RESIPOOL_WEBHOOK_URL"

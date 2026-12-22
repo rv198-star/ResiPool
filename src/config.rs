@@ -1,0 +1,720 @@
+use std::path::{Path, PathBuf};
+
+use serde::Deserialize;
+
+use crate::error::ResiPoolError;
+use crate::secret::SecretString;
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Config {
+    #[serde(default)]
+    pub general: GeneralConfig,
+    #[serde(default)]
+    pub proxy: ProxyConfig,
+    #[serde(default)]
+    pub api: ApiConfig,
+    #[serde(default)]
+    pub quota: QuotaConfig,
+    #[serde(default)]
+    pub circuit_breaker: CircuitBreakerConfig,
+    #[serde(default)]
+    pub probe: ProbeConfig,
+    #[serde(default)]
+    pub verify: VerifyConfig,
+    #[serde(default)]
+    pub candidates: CandidatesConfig,
+    #[serde(default)]
+    pub cooldown_hours: CooldownHoursConfig,
+    #[serde(default)]
+    pub scorer: ScorerConfig,
+    #[serde(default)]
+    pub lanes: Vec<LaneConfig>,
+    #[serde(default)]
+    pub notify: NotifyConfig,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct GeneralConfig {
+    pub data_dir: PathBuf,
+    pub target_watermark: usize,
+    pub max_observe_nodes: usize,
+    pub export_delivery_files: bool,
+    pub delivery_dir: PathBuf,
+    pub urnetwork_base_url: String,
+    pub ip_intel_base_url: String,
+    pub enforce_secret_file_permissions: bool,
+}
+
+impl Default for GeneralConfig {
+    fn default() -> Self {
+        Self {
+            data_dir: PathBuf::from("./data"),
+            target_watermark: 3,
+            max_observe_nodes: 1,
+            export_delivery_files: false,
+            delivery_dir: PathBuf::from("./data/delivery"),
+            urnetwork_base_url: "https://api.bringyour.com".to_string(),
+            ip_intel_base_url: "http://ip-api.com".to_string(),
+            enforce_secret_file_permissions: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct ProxyConfig {
+    pub bind_addr: String,
+    pub advertise_host: String,
+    pub port_base: u16,
+    pub auth_user: Option<String>,
+    pub auth_pass_env: Option<String>,
+    pub upstream_connect_timeout_secs: u64,
+}
+
+impl Default for ProxyConfig {
+    fn default() -> Self {
+        Self {
+            bind_addr: "127.0.0.1".to_string(),
+            advertise_host: "127.0.0.1".to_string(),
+            port_base: 18001,
+            auth_user: None,
+            auth_pass_env: None,
+            upstream_connect_timeout_secs: 20,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct ApiConfig {
+    pub bind_addr: String,
+    pub port: u16,
+    pub token_env: Option<String>,
+}
+
+impl Default for ApiConfig {
+    fn default() -> Self {
+        Self {
+            bind_addr: "127.0.0.1".to_string(),
+            port: 18080,
+            token_env: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct QuotaConfig {
+    pub max_concurrent_screening_lanes: usize,
+    pub lane_min_create_interval_secs: u64,
+    pub lane_create_jitter_secs: u64,
+    pub lane_daily_max_attempts: u32,
+    pub global_daily_max_attempts: u32,
+    pub empty_round_backoff_hours: u64,
+    pub empty_round_max_backoff_hours: u64,
+    pub rate_limit_backoff_minutes: u64,
+    pub lane_stagger_secs: u64,
+}
+
+impl Default for QuotaConfig {
+    fn default() -> Self {
+        Self {
+            max_concurrent_screening_lanes: 3,
+            lane_min_create_interval_secs: 60,
+            lane_create_jitter_secs: 20,
+            lane_daily_max_attempts: 20,
+            global_daily_max_attempts: 100,
+            empty_round_backoff_hours: 4,
+            empty_round_max_backoff_hours: 24,
+            rate_limit_backoff_minutes: 60,
+            lane_stagger_secs: 20,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct CircuitBreakerConfig {
+    pub consecutive_transport_errors: u32,
+    pub cooldown_minutes: u64,
+}
+
+impl Default for CircuitBreakerConfig {
+    fn default() -> Self {
+        Self {
+            consecutive_transport_errors: 5,
+            cooldown_minutes: 60,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct ProbeConfig {
+    pub interval_hours: u64,
+    pub jitter_minutes: u64,
+    pub retry_delay_minutes: u64,
+    pub observe_recheck_minutes: u64,
+}
+
+impl Default for ProbeConfig {
+    fn default() -> Self {
+        Self {
+            interval_hours: 4,
+            jitter_minutes: 20,
+            retry_delay_minutes: 30,
+            observe_recheck_minutes: 30,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct VerifyConfig {
+    pub allowed_countries: Vec<String>,
+    pub require_proxy_false: bool,
+    pub require_hosting_false: bool,
+    pub post_create_wait_secs: u64,
+    pub second_exit_wait_secs: u64,
+    pub connect_timeout_secs: u64,
+    pub request_timeout_secs: u64,
+    pub max_latency_ms: u64,
+    pub ipify_url: String,
+    pub google_204_url: String,
+    pub x_url: String,
+    pub speed_test_url: String,
+    pub speed_test_timeout_secs: u64,
+    pub min_speed_test_bytes: usize,
+    pub min_speed_bytes_per_sec: u64,
+    pub require_google_204: bool,
+    pub require_x_200: bool,
+}
+
+impl Default for VerifyConfig {
+    fn default() -> Self {
+        Self {
+            allowed_countries: vec!["United States".to_string()],
+            require_proxy_false: true,
+            require_hosting_false: true,
+            post_create_wait_secs: 3,
+            second_exit_wait_secs: 4,
+            connect_timeout_secs: 25,
+            request_timeout_secs: 40,
+            max_latency_ms: 5000,
+            ipify_url: "https://api.ipify.org?format=json".to_string(),
+            google_204_url: "https://www.google.com/generate_204".to_string(),
+            x_url: "https://x.com/".to_string(),
+            speed_test_url: "https://speed.cloudflare.com/__down?bytes=4000000".to_string(),
+            speed_test_timeout_secs: 45,
+            min_speed_test_bytes: 2_000_000,
+            min_speed_bytes_per_sec: 1_000_000, // 8 Mbps = 1 MB/s
+            require_google_204: true,
+            require_x_200: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct CandidatesConfig {
+    pub small_city_max_provider_count: u32,
+    pub small_city_per_city_limit: usize,
+    pub national_fetch_rounds: usize,
+    pub national_fetch_count: usize,
+    pub bw_sweetspot_min_bps: u64,
+    pub bw_sweetspot_max_bps: u64,
+    pub bw_low_penalty_bps: u64,
+    pub bw_datacenter_penalty_bps: u64,
+    pub states: Vec<String>,
+}
+
+impl Default for CandidatesConfig {
+    fn default() -> Self {
+        Self {
+            small_city_max_provider_count: 6,
+            small_city_per_city_limit: 2,
+            national_fetch_rounds: 3,
+            national_fetch_count: 100,
+            bw_sweetspot_min_bps: 1_000_000,
+            bw_sweetspot_max_bps: 15_000_000,
+            bw_low_penalty_bps: 750_000,
+            bw_datacenter_penalty_bps: 40_000_000,
+            states: vec![
+                "North Carolina",
+                "Florida",
+                "Texas",
+                "Utah",
+                "Colorado",
+                "Georgia",
+                "Ohio",
+                "Michigan",
+                "Minnesota",
+                "Kansas",
+                "Alabama",
+                "Pennsylvania",
+                "Virginia",
+                "Vermont",
+                "Maine",
+                "Idaho",
+                "Montana",
+                "Oregon",
+                "Arizona",
+                "New Mexico",
+                "Nevada",
+                "Illinois",
+                "Missouri",
+                "New Jersey",
+                "Massachusetts",
+                "Washington",
+                "California",
+                "New York",
+            ]
+            .into_iter()
+            .map(String::from)
+            .collect(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct CooldownHoursConfig {
+    pub hosting_or_proxy: i64,
+    pub manual_retire: i64,
+    pub too_slow_or_unstable: i64,
+    pub no_exit: i64,
+}
+
+impl Default for CooldownHoursConfig {
+    fn default() -> Self {
+        Self {
+            hosting_or_proxy: 1440,
+            manual_retire: 720,
+            too_slow_or_unstable: 168,
+            no_exit: 24,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ScorerMode {
+    Rules,
+    Decisions,
+}
+
+impl Default for ScorerMode {
+    fn default() -> Self {
+        Self::Rules
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub enum DecisionDialect {
+    #[serde(rename = "openai-ga")]
+    OpenAiGa,
+    #[serde(rename = "systemone-alpha")]
+    SystemOneAlpha,
+}
+
+impl Default for DecisionDialect {
+    fn default() -> Self {
+        Self::OpenAiGa
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct ScorerConfig {
+    pub mode: ScorerMode,
+    pub base_url_env: String,
+    pub default_base_url: String,
+    pub api_key_env: String,
+    pub endpoint_path: String,
+    pub dialect: DecisionDialect,
+    pub timeout_secs: u64,
+    pub batch_size: usize,
+    pub daily_max_calls: u32,
+    pub daily_max_input_tokens: u64,
+    pub max_chain_attempts: usize,
+    pub skip_confidence_threshold: f64,
+    pub models: Vec<String>,
+}
+
+impl Default for ScorerConfig {
+    fn default() -> Self {
+        Self {
+            mode: ScorerMode::Rules,
+            base_url_env: "MAGPIE_BASE_URL".to_string(),
+            default_base_url: "https://magpie.72live.com".to_string(),
+            api_key_env: "MAGPIE_API_KEY".to_string(),
+            endpoint_path: "/v1/decisions".to_string(),
+            dialect: DecisionDialect::OpenAiGa,
+            timeout_secs: 20,
+            batch_size: 50,
+            daily_max_calls: 20,
+            daily_max_input_tokens: 200_000,
+            max_chain_attempts: 3,
+            skip_confidence_threshold: 0.75,
+            models: vec![
+                "gemini-decision/gemini-decision-2".to_string(),
+                "gpt-6-luna".to_string(),
+                "typesafe/jev-latest".to_string(),
+                "opencode-go/gemini-decision-2".to_string(),
+                "opencode-go/gpt-6-luna-decision".to_string(),
+                "opencode-go/jev-1.14".to_string(),
+            ],
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct LaneConfig {
+    pub lane_id: String,
+    pub label: String,
+    pub cred_file: Option<PathBuf>,
+    pub api_key_env: Option<String>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    pub control_proxy: Option<String>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct LaneCredentialFile {
+    pub api_key: String,
+    pub label: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ResolvedLane {
+    pub lane_id: String,
+    pub label: String,
+    pub cred_source: String,
+    pub api_key: SecretString,
+    pub enabled: bool,
+    pub control_proxy: Option<SecretString>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct NotifyConfig {
+    pub dedup_minutes: i64,
+    pub channels: Vec<NotifyChannelConfig>,
+}
+
+impl Default for NotifyConfig {
+    fn default() -> Self {
+        Self {
+            dedup_minutes: 60,
+            channels: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct NotifyChannelConfig {
+    pub kind: NotifyChannelKind,
+    pub url_env: Option<String>,
+    pub url: Option<String>,
+    pub chat_id: Option<String>,
+    pub bot_token_env: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum NotifyChannelKind {
+    Webhook,
+    Telegram,
+    Bark,
+    Ntfy,
+}
+
+impl Config {
+    pub fn load_from_path(path: &Path) -> Result<Self, ResiPoolError> {
+        // Load .env if present (silently ignore if absent).
+        let _ = dotenvy::dotenv();
+
+        let raw = std::fs::read_to_string(path).map_err(|e| {
+            ResiPoolError::Config(format!("failed to read config {}: {e}", path.display()))
+        })?;
+        let mut cfg: Config = toml::from_str(&raw).map_err(|e| {
+            ResiPoolError::Config(format!("invalid TOML in {}: {e}", path.display()))
+        })?;
+        cfg.apply_env_overrides();
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    pub fn apply_env_overrides(&mut self) {
+        if let Ok(v) = std::env::var("RESIPOOL_DATA_DIR") {
+            if !v.is_empty() {
+                self.general.data_dir = PathBuf::from(v);
+            }
+        }
+        if let Ok(v) = std::env::var("RESIPOOL_TARGET_WATERMARK") {
+            if let Ok(n) = v.parse::<usize>() {
+                self.general.target_watermark = n;
+            }
+        }
+        if let Ok(v) = std::env::var("RESIPOOL_PROXY_BIND_ADDR") {
+            if !v.is_empty() {
+                self.proxy.bind_addr = v;
+            }
+        }
+        if let Ok(v) = std::env::var("RESIPOOL_PROXY_ADVERTISE_HOST") {
+            if !v.is_empty() {
+                self.proxy.advertise_host = v;
+            }
+        }
+        if let Ok(v) = std::env::var("RESIPOOL_PROXY_PORT_BASE") {
+            if let Ok(p) = v.parse::<u16>() {
+                self.proxy.port_base = p;
+            }
+        }
+        if let Ok(v) = std::env::var("RESIPOOL_API_BIND_ADDR") {
+            if !v.is_empty() {
+                self.api.bind_addr = v;
+            }
+        }
+        if let Ok(v) = std::env::var("RESIPOOL_API_PORT") {
+            if let Ok(p) = v.parse::<u16>() {
+                self.api.port = p;
+            }
+        }
+        if let Ok(v) = std::env::var("RESIPOOL_MIN_SPEED_BYTES_PER_SEC") {
+            if let Ok(n) = v.parse::<u64>() {
+                self.verify.min_speed_bytes_per_sec = n;
+            }
+        }
+        if let Ok(v) = std::env::var("RESIPOOL_MAX_LATENCY_MS") {
+            if let Ok(n) = v.parse::<u64>() {
+                self.verify.max_latency_ms = n;
+            }
+        }
+        if let Ok(v) = std::env::var("RESIPOOL_SCORER_MODE") {
+            match v.to_lowercase().as_str() {
+                "rules" => self.scorer.mode = ScorerMode::Rules,
+                "decisions" => self.scorer.mode = ScorerMode::Decisions,
+                _ => {}
+            }
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), ResiPoolError> {
+        if self.general.target_watermark == 0 || self.general.target_watermark > 32 {
+            return Err(ResiPoolError::Config(
+                "general.target_watermark must be between 1 and 32".into(),
+            ));
+        }
+        let max_slot_port = self
+            .proxy
+            .port_base
+            .checked_add(self.general.target_watermark as u16)
+            .ok_or_else(|| ResiPoolError::Config("proxy port range overflow".into()))?;
+        if self.proxy.port_base == 0 || max_slot_port == 0 {
+            return Err(ResiPoolError::Config("invalid proxy.port_base".into()));
+        }
+        if self.quota.max_concurrent_screening_lanes == 0 {
+            return Err(ResiPoolError::Config(
+                "quota.max_concurrent_screening_lanes must be >= 1".into(),
+            ));
+        }
+        if self.scorer.batch_size == 0 || self.scorer.batch_size > 130 {
+            return Err(ResiPoolError::Config(
+                "scorer.batch_size must be between 1 and 130 (<= 400 questions per batch)".into(),
+            ));
+        }
+        if self.lanes.is_empty() {
+            return Err(ResiPoolError::Config(
+                "at least one [[lanes]] entry is required".into(),
+            ));
+        }
+        let mut seen = std::collections::HashSet::new();
+        for lane in &self.lanes {
+            if lane.lane_id.trim().is_empty() {
+                return Err(ResiPoolError::Config("lane_id cannot be empty".into()));
+            }
+            if !seen.insert(&lane.lane_id) {
+                return Err(ResiPoolError::Config(format!(
+                    "duplicate lane_id: {}",
+                    lane.lane_id
+                )));
+            }
+            if lane.cred_file.is_none() && lane.api_key_env.is_none() {
+                return Err(ResiPoolError::Config(format!(
+                    "lane {} must specify cred_file or api_key_env",
+                    lane.lane_id
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn resolve_lanes(&self) -> Result<Vec<ResolvedLane>, ResiPoolError> {
+        let mut out = Vec::with_capacity(self.lanes.len());
+        for lane in &self.lanes {
+            let (api_key, cred_source) = if let Some(env_name) = &lane.api_key_env {
+                match std::env::var(env_name) {
+                    Ok(v) if !v.trim().is_empty() => (SecretString::new(v.trim()), format!("env:{env_name}")),
+                    _ => {
+                        if let Some(path) = &lane.cred_file {
+                            load_lane_key_from_file(path, self.general.enforce_secret_file_permissions)?
+                        } else {
+                            return Err(ResiPoolError::Config(format!(
+                                "lane {} missing env var {env_name}",
+                                lane.lane_id
+                            )));
+                        }
+                    }
+                }
+            } else if let Some(path) = &lane.cred_file {
+                load_lane_key_from_file(path, self.general.enforce_secret_file_permissions)?
+            } else {
+                unreachable!("validated")
+            };
+
+            if !api_key.expose().starts_with("urn_") {
+                tracing::warn!(
+                    lane_id = %lane.lane_id,
+                    "URnetwork api_key does not start with expected 'urn_' prefix"
+                );
+            }
+
+            out.push(ResolvedLane {
+                lane_id: lane.lane_id.clone(),
+                label: lane.label.clone(),
+                cred_source,
+                api_key,
+                enabled: lane.enabled,
+                control_proxy: lane.control_proxy.as_ref().map(|s| SecretString::new(s)),
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn resolved_api_token(&self) -> Option<SecretString> {
+        self.api
+            .token_env
+            .as_deref()
+            .and_then(|env| std::env::var(env).ok())
+            .filter(|v| !v.trim().is_empty())
+            .map(SecretString::new)
+    }
+
+    pub fn resolved_proxy_auth(&self) -> Option<(String, SecretString)> {
+        let user = self.proxy.auth_user.as_ref()?.trim();
+        if user.is_empty() {
+            return None;
+        }
+        let pass_env = self.proxy.auth_pass_env.as_deref()?;
+        let pass = std::env::var(pass_env).ok()?;
+        if pass.is_empty() {
+            return None;
+        }
+        Some((user.to_string(), SecretString::new(pass)))
+    }
+
+    pub fn resolved_scorer_base_url(&self) -> String {
+        std::env::var(&self.scorer.base_url_env)
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| self.scorer.default_base_url.clone())
+    }
+
+    pub fn resolved_scorer_api_key(&self) -> Option<SecretString> {
+        std::env::var(&self.scorer.api_key_env)
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .map(SecretString::new)
+    }
+
+    pub fn db_path(&self) -> PathBuf {
+        self.general.data_dir.join("resipool.db")
+    }
+}
+
+fn load_lane_key_from_file(
+    path: &Path,
+    enforce_perms: bool,
+) -> Result<(SecretString, String), ResiPoolError> {
+    if enforce_perms {
+        check_file_mode_0600(path)?;
+    }
+    let raw = std::fs::read_to_string(path).map_err(|e| {
+        ResiPoolError::Config(format!("failed to read lane credential {}: {e}", path.display()))
+    })?;
+    let parsed: LaneCredentialFile = serde_json::from_str(&raw).map_err(|e| {
+        ResiPoolError::Config(format!(
+            "invalid JSON in lane credential {}: {e}",
+            path.display()
+        ))
+    })?;
+    if parsed.api_key.trim().is_empty() {
+        return Err(ResiPoolError::Config(format!(
+            "empty api_key in {}",
+            path.display()
+        )));
+    }
+    Ok((
+        SecretString::new(parsed.api_key.trim()),
+        format!("file:{}", path.display()),
+    ))
+}
+
+#[cfg(unix)]
+pub fn check_file_mode_0600(path: &Path) -> Result<(), ResiPoolError> {
+    use std::os::unix::fs::PermissionsExt;
+    let meta = std::fs::metadata(path).map_err(|e| {
+        ResiPoolError::Config(format!("cannot stat secret file {}: {e}", path.display()))
+    })?;
+    let mode = meta.permissions().mode() & 0o777;
+    if mode & 0o077 != 0 {
+        return Err(ResiPoolError::Config(format!(
+            "secret file {} has insecure permissions {:04o}; expected 0600",
+            path.display(),
+            mode
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+pub fn check_file_mode_0600(_path: &Path) -> Result<(), ResiPoolError> {
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn rejects_insecure_credential_file_permissions() {
+        let dir = tempfile::tempdir().unwrap();
+        let cred = dir.path().join("lane-1.json");
+        std::fs::write(&cred, r#"{"api_key":"urn_test_1234567890"}"#).unwrap();
+        std::fs::set_permissions(&cred, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let err = check_file_mode_0600(&cred).unwrap_err();
+        assert!(err.to_string().contains("insecure permissions"));
+
+        std::fs::set_permissions(&cred, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(check_file_mode_0600(&cred).is_ok());
+    }
+
+    #[test]
+    fn parses_example_config() {
+        let raw = include_str!("../config/config.example.toml");
+        let cfg: Config = toml::from_str(raw).unwrap();
+        cfg.validate().unwrap();
+        assert_eq!(cfg.general.target_watermark, 3);
+        assert_eq!(cfg.verify.min_speed_bytes_per_sec, 1_000_000);
+        assert_eq!(cfg.proxy.port_base, 18001);
+        assert_eq!(cfg.api.port, 18080);
+    }
+}

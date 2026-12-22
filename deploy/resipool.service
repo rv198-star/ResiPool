@@ -1,0 +1,20 @@
+[Unit]
+Description=ResiPool US Residential Proxy Pool Coordinator
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=resipool
+Group=resipool
+WorkingDirectory=/var/lib/resipool
+EnvironmentFile=-/etc/resipool/.env
+ExecStart=/usr/local/bin/resipool --config /etc/resipool/config.toml daemon
+Restart=on-failure
+RestartSec=10
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/resipool
+
+[Install]
+WantedBy=multi-user.target
