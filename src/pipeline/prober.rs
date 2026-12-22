@@ -182,6 +182,8 @@ async fn verify_probe_exit(
             let purity_ok = country_ok
                 && (!verify_cfg.require_proxy_false || !info.proxy)
                 && (!verify_cfg.require_hosting_false || !info.hosting)
+                && (!verify_cfg.require_net_coffee_no_vpn || !info.vpn)
+                && (!verify_cfg.require_net_coffee_no_tor || !info.tor)
                 && rules.is_isp_allowed(&info);
             if purity_ok {
                 ProbeOutcome::Healthy {
@@ -192,8 +194,11 @@ async fn verify_probe_exit(
             } else {
                 ProbeOutcome::Failed {
                     reason: format!(
-                        "exit IP drifted to impure IP {} (country={}, proxy={}, hosting={}, isp={})",
-                        info.ip, info.country, info.proxy, info.hosting, info.isp
+                        "exit IP drifted to impure IP {} (country={}, {}, isp={})",
+                        info.ip,
+                        info.country,
+                        info.purity_summary(),
+                        info.isp
                     ),
                 }
             }

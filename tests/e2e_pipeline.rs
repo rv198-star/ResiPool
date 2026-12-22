@@ -241,6 +241,7 @@ fn base_test_config(ur_base: String, ip_api_base: String, target_port: u16) -> C
     cfg.verify.speed_test_url = format!("http://127.0.0.1:{target_port}/speed");
     cfg.verify.min_speed_test_bytes = 2_000_000;
     cfg.verify.min_speed_bytes_per_sec = 1_000_000; // 8 Mbps = 1 MB/s
+    cfg.verify.ip_net_coffee_enabled = false;
     cfg.candidates.states = vec!["North Carolina".into()];
     cfg.candidates.national_fetch_rounds = 1;
     cfg.scorer.mode = ScorerMode::Rules;
@@ -1373,4 +1374,89 @@ async fn test_data_plane_falls_back_from_broken_direct_to_best_relay_and_probe_f
         slot_table.get(1).unwrap().data_route_name.as_deref(),
         Some("slow-relay")
     );
+}
+
+#[tokio::test]
+async fn test_net_coffee_rejects_proxy_and_vpn_even_when_ip_api_is_clean() {
+    use resipool::intel::net_coffee::{CompositeIpIntel, NetCoffeeClient, NetCoffeePolicy};
+    use resipool::intel::IpIntelProvider;
+
+    let ip_api_mock = MockServer::start().await;
+    let nc_mock = MockServer::start().await;
+
+    // ip-api says clean for both IPs
+    Mock::given(method("GET"))
+        .and(path("/json/173.66.95.226"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "status": "success", "country": "United States", "regionName": "Virginia",
+            "city": "Arlington", "isp": "Verizon Business", "org": "Verizon Business",
+            "as": "AS701 Verizon Business", "proxy": false, "hosting": false, "query": "173.66.95.226"
+        })))
+        .mount(&ip_api_mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/json/136.61.22.225"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "status": "success", "country": "United States", "regionName": "North Carolina",
+            "city": "Raleigh", "isp": "Google Fiber Inc.", "org": "Google Fiber Inc",
+            "as": "AS16591 Google Fiber Inc.", "proxy": false, "hosting": false, "query": "136.61.22.225"
+        })))
+        .mount(&ip_api_mock)
+        .await;
+
+    // ip.net.coffee flags 173.66.95.226 as Proxy, and 136.61.22.225 as clean
+    Mock::given(method("GET"))
+        .and(path("/api/ip/lookup/173.66.95.226"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "ip": "173.66.95.226", "isResidential": true, "is_datacenter": false,
+            "is_proxy": true, "is_vpn": false, "is_tor": false, "trust_score": 94
+        })))
+        .mount(&nc_mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/ip/lookup/136.61.22.225"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "ip": "136.61.22.225", "isResidential": true, "is_datacenter": false,
+            "is_proxy": false, "is_vpn": false, "is_tor": false, "trust_score": 100
+        })))
+        .mount(&nc_mock)
+        .await;
+
+    let intel = CompositeIpIntel::new(
+        Arc::new(IpApiClient::new(ip_api_mock.uri())),
+        Some(NetCoffeeClient::new(nc_mock.uri())),
+        NetCoffeePolicy::default(),
+    );
+
+    let bad = intel.lookup("173.66.95.226").await.unwrap();
+    assert!(bad.proxy, "net.coffee is_proxy=true must mark proxy=true");
+    assert_eq!(bad.net_coffee_score, Some(94));
+    assert!(bad.purity_summary().contains("net.coffee"));
+
+    let good = intel.lookup("136.61.22.225").await.unwrap();
+    assert!(!good.proxy && !good.vpn && !good.tor && !good.hosting);
+    assert_eq!(good.net_coffee_score, Some(100));
+
+    // Also verify VPN-only flag rejects via full verify_pinned_proxy!
+    Mock::given(method("GET"))
+        .and(path("/json/99.190.44.223"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "status": "success", "country": "United States", "regionName": "North Carolina",
+            "city": "Cornelius", "isp": "AT&T", "org": "AT&T", "as": "AS7018",
+            "proxy": false, "hosting": false, "query": "99.190.44.223"
+        })))
+        .mount(&ip_api_mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/ip/lookup/99.190.44.223"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "ip": "99.190.44.223", "isResidential": true, "is_datacenter": false,
+            "is_proxy": false, "is_vpn": true, "is_tor": false, "trust_score": 95
+        })))
+        .mount(&nc_mock)
+        .await;
+
+    let vpn_info = intel.lookup("99.190.44.223").await.unwrap();
+    assert!(!vpn_info.proxy);
+    assert!(vpn_info.vpn, "net.coffee is_vpn=true must mark vpn=true");
 }

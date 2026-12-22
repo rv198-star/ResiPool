@@ -668,12 +668,16 @@ pub async fn verify_pinned_proxy(
         };
     }
 
-    if (cfg.require_proxy_false && info.proxy) || (cfg.require_hosting_false && info.hosting) {
+    if (cfg.require_proxy_false && info.proxy)
+        || (cfg.require_hosting_false && info.hosting)
+        || (cfg.require_net_coffee_no_vpn && info.vpn)
+        || (cfg.require_net_coffee_no_tor && info.tor)
+    {
         return VerifyOutcome::Rejected {
             outcome: "rejected_hosting_proxy",
             fail_stage: "hard_rules",
             cooldown_reason: CooldownReason::HostingOrProxy,
-            error_summary: format!("proxy={}, hosting={}", info.proxy, info.hosting),
+            error_summary: info.purity_summary(),
             exit_info: Some(info),
             stable_ip: None,
             google_status: None,

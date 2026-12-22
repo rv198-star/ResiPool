@@ -289,6 +289,13 @@ mod tests {
             asn: asn.into(),
             proxy: false,
             hosting: false,
+            vpn: false,
+            tor: false,
+            net_coffee_proxy: None,
+            net_coffee_vpn: None,
+            net_coffee_tor: None,
+            net_coffee_datacenter: None,
+            net_coffee_score: None,
         }
     }
 

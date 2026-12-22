@@ -12,6 +12,8 @@ use crate::config::Config;
 use crate::coordinator::Coordinator;
 use crate::db::Database;
 use crate::intel::ip_api::IpApiClient;
+use crate::intel::net_coffee::{CompositeIpIntel, NetCoffeeClient, NetCoffeePolicy};
+use crate::intel::IpIntelProvider;
 use crate::notify::NotifierManager;
 use crate::proxy_gateway::slot_table::SlotTable;
 use crate::proxy_gateway::start_proxy_gateway;
@@ -160,7 +162,22 @@ async fn run_daemon(config_path: &PathBuf) -> anyhow::Result<()> {
     let resolved_lanes = cfg.resolve_lanes()?;
     let db = Database::open(&cfg.db_path())?;
     let slot_table = SlotTable::new(cfg.general.target_watermark, cfg.proxy.port_base);
-    let intel = Arc::new(IpApiClient::new(cfg.general.ip_intel_base_url.clone()));
+    let primary_intel: Arc<dyn IpIntelProvider> =
+        Arc::new(IpApiClient::new(cfg.general.ip_intel_base_url.clone()));
+    let intel: Arc<dyn IpIntelProvider> = if cfg.verify.ip_net_coffee_enabled {
+        Arc::new(CompositeIpIntel::new(
+            primary_intel,
+            Some(NetCoffeeClient::new(cfg.verify.ip_net_coffee_base_url.clone())),
+            NetCoffeePolicy {
+                reject_proxy: cfg.verify.require_net_coffee_no_proxy,
+                reject_vpn: cfg.verify.require_net_coffee_no_vpn,
+                reject_tor: cfg.verify.require_net_coffee_no_tor,
+                reject_datacenter: cfg.verify.require_net_coffee_no_datacenter,
+            },
+        ))
+    } else {
+        primary_intel
+    };
     let scorer = ResilientScorer::from_config(&cfg, db.clone());
     let notifier = NotifierManager::from_config(&cfg.notify, db.clone());
 

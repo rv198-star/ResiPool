@@ -93,6 +93,13 @@ impl IpIntelProvider for IpApiClient {
             asn: raw.asn,
             proxy: raw.proxy,
             hosting: raw.hosting,
+            vpn: false,
+            tor: false,
+            net_coffee_proxy: None,
+            net_coffee_vpn: None,
+            net_coffee_tor: None,
+            net_coffee_datacenter: None,
+            net_coffee_score: None,
         })
     }
 }
