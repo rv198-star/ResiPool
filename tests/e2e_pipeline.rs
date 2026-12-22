@@ -1293,16 +1293,19 @@ async fn test_data_plane_falls_back_from_broken_direct_to_best_relay_and_probe_f
         resipool::config::RelayConfig {
             name: "dead-relay".into(),
             proxy: format!("http://127.0.0.1:{dead_relay_port}"),
+            proxy_env: None,
             use_tls: false,
         },
         resipool::config::RelayConfig {
             name: "slow-relay".into(),
             proxy: format!("http://127.0.0.1:{slow_relay_port}"),
+            proxy_env: None,
             use_tls: false,
         },
         resipool::config::RelayConfig {
             name: "fast-relay".into(),
             proxy: format!("http://127.0.0.1:{fast_relay_port}"),
+            proxy_env: None,
             use_tls: false,
         },
     ];

@@ -266,7 +266,10 @@ impl Default for DataPlaneConfig {
 #[derive(Debug, Clone, Deserialize)]
 pub struct RelayConfig {
     pub name: String,
+    #[serde(default)]
     pub proxy: String,
+    #[serde(default)]
+    pub proxy_env: Option<String>,
     #[serde(default)]
     pub use_tls: bool,
 }
@@ -559,6 +562,53 @@ impl Config {
                 _ => {}
             }
         }
+        if let Ok(v) = std::env::var("RESIPOOL_IP_NET_COFFEE_ENABLED") {
+            if let Some(b) = parse_env_bool(&v) {
+                self.verify.ip_net_coffee_enabled = b;
+            }
+        }
+        if let Ok(v) = std::env::var("RESIPOOL_DATA_PLANE_PREFER_DIRECT") {
+            if let Some(b) = parse_env_bool(&v) {
+                self.data_plane.prefer_direct = b;
+            }
+        }
+        if let Ok(v) = std::env::var("RESIPOOL_DATA_PLANE_DIRECT_USE_HTTPS_PROXY") {
+            if let Some(b) = parse_env_bool(&v) {
+                self.data_plane.direct_use_https_proxy = b;
+            }
+        }
+        if let Ok(v) = std::env::var("RESIPOOL_DATA_PLANE_BENCHMARK_ROUNDS") {
+            if let Ok(n) = v.parse::<usize>() {
+                if n >= 1 {
+                    self.data_plane.benchmark_rounds = n;
+                }
+            }
+        }
+        if let Ok(v) = std::env::var("RESIPOOL_DATA_PLANE_DIRECT_MAX_LATENCY_MS") {
+            if let Ok(n) = v.parse::<u64>() {
+                self.data_plane.direct_max_latency_ms = n;
+            }
+        }
+        // Resolve per-relay proxy_env references before optional full-list env override.
+        for relay in &mut self.data_plane.relays {
+            if let Some(env_name) = &relay.proxy_env {
+                if let Ok(val) = std::env::var(env_name) {
+                    if !val.trim().is_empty() {
+                        relay.proxy = val.trim().to_string();
+                    }
+                }
+            }
+        }
+        if let Ok(v) = std::env::var("RESIPOOL_DATA_PLANE_RELAYS") {
+            if !v.trim().is_empty() {
+                match parse_relays_env(&v) {
+                    Ok(relays) => self.data_plane.relays = relays,
+                    Err(e) => {
+                        tracing::warn!(error = %e, "ignoring invalid RESIPOOL_DATA_PLANE_RELAYS");
+                    }
+                }
+            }
+        }
     }
 
     pub fn validate(&self) -> Result<(), ResiPoolError> {
@@ -763,6 +813,68 @@ pub fn check_file_mode_0600(_path: &Path) -> Result<(), ResiPoolError> {
     Ok(())
 }
 
+fn parse_env_bool(raw: &str) -> Option<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" => Some(false),
+        _ => None,
+    }
+}
+
+/// Parses `RESIPOOL_DATA_PLANE_RELAYS` from either:
+/// - JSON array: `[{"name":"relay-a","proxy":"http://host:port","use_tls":false}]`
+/// - Comma-separated pairs or URLs: `relay-a=http://host:port,http://host2:port2`
+pub fn parse_relays_env(raw: &str) -> Result<Vec<RelayConfig>, ResiPoolError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    if trimmed.starts_with('[') {
+        let mut list: Vec<RelayConfig> = serde_json::from_str(trimmed).map_err(|e| {
+            ResiPoolError::Config(format!("invalid JSON in RESIPOOL_DATA_PLANE_RELAYS: {e}"))
+        })?;
+        for relay in &mut list {
+            if let Some(env_name) = &relay.proxy_env {
+                if let Ok(val) = std::env::var(env_name) {
+                    if !val.trim().is_empty() {
+                        relay.proxy = val.trim().to_string();
+                    }
+                }
+            }
+        }
+        return Ok(list);
+    }
+
+    let mut out = Vec::new();
+    for (idx, item) in trimmed.split(',').enumerate() {
+        let entry = item.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        let (name, proxy) = if let Some((lhs, rhs)) = entry.split_once('=') {
+            if lhs.contains("://") {
+                (format!("relay-{}", idx + 1), entry.to_string())
+            } else {
+                (lhs.trim().to_string(), rhs.trim().to_string())
+            }
+        } else {
+            (format!("relay-{}", idx + 1), entry.to_string())
+        };
+        if name.is_empty() || proxy.is_empty() {
+            return Err(ResiPoolError::Config(format!(
+                "invalid relay entry in RESIPOOL_DATA_PLANE_RELAYS: {entry}"
+            )));
+        }
+        out.push(RelayConfig {
+            name,
+            proxy,
+            proxy_env: None,
+            use_tls: false,
+        });
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -791,5 +903,26 @@ mod tests {
         assert_eq!(cfg.verify.min_speed_bytes_per_sec, 1_000_000);
         assert_eq!(cfg.proxy.port_base, 18001);
         assert_eq!(cfg.api.port, 18080);
+    }
+
+    #[test]
+    fn parses_relays_from_env_formats() {
+        let csv = parse_relays_env(
+            "KR.OCI-KR-Hy2=http://192.168.5.20:10836, http://192.168.5.20:10816",
+        )
+        .unwrap();
+        assert_eq!(csv.len(), 2);
+        assert_eq!(csv[0].name, "KR.OCI-KR-Hy2");
+        assert_eq!(csv[0].proxy, "http://192.168.5.20:10836");
+        assert_eq!(csv[1].name, "relay-2");
+        assert_eq!(csv[1].proxy, "http://192.168.5.20:10816");
+
+        let json_list = parse_relays_env(
+            r#"[{"name":"us-1","proxy":"socks5h://127.0.0.1:1080","use_tls":true}]"#,
+        )
+        .unwrap();
+        assert_eq!(json_list.len(), 1);
+        assert_eq!(json_list[0].name, "us-1");
+        assert!(json_list[0].use_tls);
     }
 }
