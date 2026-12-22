@@ -1,6 +1,10 @@
 # Stage 1: Build release binary
 FROM rust:1-slim-bookworm AS builder
 
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends build-essential cmake pkg-config ca-certificates && \
+    rm -rf /var/lib/apt/lists/*
+
 WORKDIR /src
 
 # Cache dependencies first
