@@ -40,6 +40,7 @@ pub struct Config {
 pub struct GeneralConfig {
     pub data_dir: PathBuf,
     pub target_watermark: usize,
+    pub standby_slots: usize,
     pub max_observe_nodes: usize,
     pub export_delivery_files: bool,
     pub delivery_dir: PathBuf,
@@ -53,6 +54,7 @@ impl Default for GeneralConfig {
         Self {
             data_dir: PathBuf::from("./data"),
             target_watermark: 3,
+            standby_slots: 2,
             max_observe_nodes: 1,
             export_delivery_files: false,
             delivery_dir: PathBuf::from("./data/delivery"),
@@ -154,8 +156,18 @@ impl Default for CircuitBreakerConfig {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct ProbeConfig {
+    /// Lightweight keepalive interval in seconds (default 300 = 5 minutes).
+    pub interval_secs: u64,
+    /// Random jitter applied as +/- jitter_secs around `interval_secs` (default 45s).
+    pub jitter_secs: u64,
+    /// Periodic 4MB speed-test interval in minutes for active `ready` slots only (default 60m).
+    pub speed_test_interval_mins: u64,
+    /// Random jitter applied as +/- speed_test_jitter_mins around `speed_test_interval_mins` (default 5m).
+    pub speed_test_jitter_mins: u64,
+    /// Legacy field kept for backward config compatibility; ignored when `interval_secs > 0`.
     pub interval_hours: u64,
     pub jitter_minutes: u64,
+    /// Retry delay for `suspected_down` confirmation when no standby replaces it (default 5m).
     pub retry_delay_minutes: u64,
     pub observe_recheck_minutes: u64,
 }
@@ -163,9 +175,13 @@ pub struct ProbeConfig {
 impl Default for ProbeConfig {
     fn default() -> Self {
         Self {
+            interval_secs: 300,
+            jitter_secs: 45,
+            speed_test_interval_mins: 60,
+            speed_test_jitter_mins: 5,
             interval_hours: 4,
             jitter_minutes: 20,
-            retry_delay_minutes: 30,
+            retry_delay_minutes: 5,
             observe_recheck_minutes: 30,
         }
     }
@@ -518,6 +534,11 @@ impl Config {
         if let Ok(v) = std::env::var("RESIPOOL_TARGET_WATERMARK") {
             if let Ok(n) = v.parse::<usize>() {
                 self.general.target_watermark = n;
+            }
+        }
+        if let Ok(v) = std::env::var("RESIPOOL_STANDBY_SLOTS") {
+            if let Ok(n) = v.parse::<usize>() {
+                self.general.standby_slots = n;
             }
         }
         if let Ok(v) = std::env::var("RESIPOOL_PROXY_BIND_ADDR") {

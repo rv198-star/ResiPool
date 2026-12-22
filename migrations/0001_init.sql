@@ -112,6 +112,7 @@ CREATE TABLE IF NOT EXISTS pool_nodes (
     state TEXT NOT NULL,
     admitted_at TEXT NOT NULL,
     last_probed_at TEXT,
+    last_speed_test_at TEXT,
     suspected_since TEXT,
     retired_at TEXT,
     retire_reason TEXT

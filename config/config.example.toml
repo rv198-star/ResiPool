@@ -1,6 +1,7 @@
 [general]
 data_dir = "./data"
 target_watermark = 3
+standby_slots = 2
 max_observe_nodes = 1
 export_delivery_files = false
 delivery_dir = "./data/delivery"
@@ -36,9 +37,11 @@ consecutive_transport_errors = 5
 cooldown_minutes = 60
 
 [probe]
-interval_hours = 4
-jitter_minutes = 20
-retry_delay_minutes = 30
+interval_secs = 300
+jitter_secs = 45
+speed_test_interval_mins = 60
+speed_test_jitter_mins = 5
+retry_delay_minutes = 5
 observe_recheck_minutes = 30
 
 [verify]

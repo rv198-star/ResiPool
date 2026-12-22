@@ -18,6 +18,7 @@ fn map_pool_node(row: &Row<'_>) -> rusqlite::Result<PoolNodeRecord> {
     let edge_https_raw: Option<i64> = row.get(33)?;
     let data_route_name: Option<String> = row.get(34)?;
     let data_proxy_raw: Option<String> = row.get(35)?;
+    let last_speed_test_at: Option<String> = row.get(36)?;
     Ok(PoolNodeRecord {
         id: row.get(0)?,
         slot_no: slot_raw.map(|s| s as usize),
@@ -52,6 +53,7 @@ fn map_pool_node(row: &Row<'_>) -> rusqlite::Result<PoolNodeRecord> {
         state: row.get(25)?,
         admitted_at: row.get(26)?,
         last_probed_at: row.get(27)?,
+        last_speed_test_at,
         suspected_since: row.get(28)?,
         retired_at: row.get(29)?,
         retire_reason: row.get(30)?,
@@ -64,15 +66,26 @@ const SELECT_POOL_NODE_COLS: &str = "
     exit_isp, exit_org, exit_as, latency_ms, google_204_ms, x_200_ms, exit_proxy, exit_hosting,
     steady_mb_s, post_verdict, post_resi_prob, state, admitted_at, last_probed_at,
     suspected_since, retired_at, retire_reason,
-    edge_use_tls, edge_http_port, edge_https_port, data_route_name, data_proxy_url
+    edge_use_tls, edge_http_port, edge_https_port, data_route_name, data_proxy_url,
+    last_speed_test_at
 ";
+
+#[derive(Debug, Clone)]
+pub enum AdmitResult {
+    Admitted(PoolNodeRecord),
+    ReplacedSuspected {
+        admitted: PoolNodeRecord,
+        replaced: PoolNodeRecord,
+    },
+    PoolFull,
+}
 
 impl Database {
     pub fn list_active_pool_nodes(&self) -> Result<Vec<PoolNodeRecord>, ResiPoolError> {
         let conn = self.lock()?;
         let sql = format!(
             "SELECT {SELECT_POOL_NODE_COLS} FROM pool_nodes
-             WHERE state IN ('ready', 'observe', 'suspected_down')
+             WHERE state IN ('ready', 'observe', 'suspected_down', 'standby')
              ORDER BY COALESCE(slot_no, 9999) ASC, id ASC"
         );
         let mut stmt = conn.prepare(&sql)?;
@@ -90,6 +103,40 @@ impl Database {
             |r| r.get(0),
         )?;
         Ok(cnt as usize)
+    }
+
+    pub fn count_suspected_down_nodes(&self) -> Result<usize, ResiPoolError> {
+        let conn = self.lock()?;
+        let cnt: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM pool_nodes WHERE state = 'suspected_down'",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(cnt as usize)
+    }
+
+    pub fn count_standby_nodes(&self) -> Result<usize, ResiPoolError> {
+        let conn = self.lock()?;
+        let cnt: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM pool_nodes WHERE state = 'standby'",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(cnt as usize)
+    }
+
+    pub fn list_standby_nodes(&self) -> Result<Vec<PoolNodeRecord>, ResiPoolError> {
+        let conn = self.lock()?;
+        let sql = format!(
+            "SELECT {SELECT_POOL_NODE_COLS} FROM pool_nodes
+             WHERE state = 'standby'
+             ORDER BY id ASC"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt
+            .query_map([], map_pool_node)?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
     }
 
     pub fn count_observe_nodes(&self) -> Result<usize, ResiPoolError> {
@@ -117,7 +164,7 @@ impl Database {
         let conn = self.lock()?;
         let sql = format!(
             "SELECT {SELECT_POOL_NODE_COLS} FROM pool_nodes
-             WHERE lane_id = ?1 AND state IN ('ready', 'observe', 'suspected_down')"
+             WHERE lane_id = ?1 AND state IN ('ready', 'observe', 'suspected_down', 'standby')"
         );
         conn.query_row(&sql, params![lane_id], map_pool_node)
             .optional()
@@ -174,13 +221,14 @@ impl Database {
                 proxy_host, proxy_port, edge_use_tls, edge_http_port, edge_https_port,
                 data_route_name, data_proxy_url, auth_token, exit_ip, exit_country, exit_region, exit_city,
                 exit_isp, exit_org, exit_as, exit_proxy, exit_hosting, latency_ms, google_204_ms,
-                x_200_ms, steady_mb_s, post_verdict, post_resi_prob, state, admitted_at, last_probed_at
+                x_200_ms, steady_mb_s, post_verdict, post_resi_prob, state, admitted_at, last_probed_at,
+                last_speed_test_at
              ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6,
                 ?7, ?8, ?9, ?10, ?11,
                 ?12, ?13, ?14, ?15, ?16, ?17, ?18,
                 ?19, ?20, ?21, ?22, ?23, ?24, ?25,
-                ?26, ?27, ?28, ?29, ?30, ?31, ?31
+                ?26, ?27, ?28, ?29, ?30, ?31, ?31, ?31
              )",
             params![
                 slot_no,
@@ -217,10 +265,10 @@ impl Database {
             ],
         )?;
         let id = tx.last_insert_rowid();
-        let lane_state = if node.state == "ready" {
-            "holding"
-        } else {
-            "observing"
+        let lane_state = match node.state.as_str() {
+            "ready" => "holding",
+            "standby" => "standby",
+            _ => "observing",
         };
         tx.execute(
             "UPDATE lanes SET state = ?2, last_error = NULL, updated_at = ?3 WHERE lane_id = ?1",
@@ -231,6 +279,228 @@ impl Database {
         let inserted = tx.query_row(&sql, params![id], map_pool_node)?;
         tx.commit()?;
         Ok(Some(inserted))
+    }
+
+    /// Atomically admit a newly verified node under the N+2 scheme:
+    /// 1. If a primary slot `1..=target_watermark` is free, admit directly as `ready`.
+    /// 2. Else if a primary slot is currently `suspected_down` (not yet recovered), immediately replace it
+    ///    with the new node (`ready`, same `slot_no`), marking the old node `dead`.
+    /// 3. Else if `standby_count < standby_slots` (e.g. `suspected_down` already recovered in the meantime),
+    ///    retain the verified node in the warm standby pool (`state = 'standby'`, `slot_no = NULL`, keepalive only).
+    /// 4. Else return `AdmitResult::PoolFull`.
+    pub fn admit_or_replace_suspected_atomic(
+        &self,
+        node: &NewPoolNode,
+        target_watermark: usize,
+        standby_slots: usize,
+        max_observe: usize,
+    ) -> Result<AdmitResult, ResiPoolError> {
+        if node.state == "observe" {
+            return match self.admit_pool_node_atomic(node, target_watermark, max_observe)? {
+                Some(n) => Ok(AdmitResult::Admitted(n)),
+                None => Ok(AdmitResult::PoolFull),
+            };
+        }
+
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+
+        // Ensure this lane does not already hold an active node (including standby).
+        let lane_busy: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM pool_nodes
+             WHERE lane_id = ?1 AND state IN ('ready', 'observe', 'suspected_down', 'standby')",
+            params![node.lane_id],
+            |r| r.get(0),
+        )?;
+        if lane_busy > 0 {
+            tx.rollback()?;
+            return Ok(AdmitResult::PoolFull);
+        }
+
+        let mut stmt = tx.prepare(
+            "SELECT slot_no FROM pool_nodes
+             WHERE slot_no IS NOT NULL AND state IN ('ready', 'suspected_down')",
+        )?;
+        let used: HashSet<usize> = stmt
+            .query_map([], |r| Ok(r.get::<_, i64>(0)? as usize))?
+            .collect::<Result<HashSet<_>, _>>()?;
+        drop(stmt);
+
+        let now = now_rfc3339();
+        let (target_slot, target_state, replaced_node): (Option<i64>, &str, Option<PoolNodeRecord>) =
+            if let Some(free) = (1..=target_watermark).find(|s| !used.contains(s)) {
+                (Some(free as i64), "ready", None)
+            } else {
+                let sql_sus = format!(
+                    "SELECT {SELECT_POOL_NODE_COLS} FROM pool_nodes
+                     WHERE state = 'suspected_down' AND slot_no IS NOT NULL
+                     ORDER BY COALESCE(suspected_since, last_probed_at, admitted_at) ASC, id ASC
+                     LIMIT 1"
+                );
+                let sus_opt: Option<PoolNodeRecord> =
+                    tx.query_row(&sql_sus, [], map_pool_node).optional()?;
+                if let Some(old) = sus_opt {
+                    let slot = old.slot_no.map(|s| s as i64);
+                    tx.execute(
+                        "UPDATE pool_nodes
+                         SET state = 'dead',
+                             slot_no = NULL,
+                             retired_at = ?2,
+                             retire_reason = 'replaced_while_suspected_down'
+                         WHERE id = ?1",
+                        params![old.id, now],
+                    )?;
+                    tx.execute(
+                        "UPDATE lanes
+                         SET state = CASE WHEN state IN ('holding', 'observing', 'standby') THEN 'idle' ELSE state END,
+                             updated_at = ?2
+                         WHERE lane_id = ?1",
+                        params![old.lane_id, now],
+                    )?;
+                    (slot, "ready", Some(old))
+                } else {
+                    let st_cnt: i64 = tx.query_row(
+                        "SELECT COUNT(*) FROM pool_nodes WHERE state = 'standby'",
+                        [],
+                        |r| r.get(0),
+                    )?;
+                    if (st_cnt as usize) < standby_slots {
+                        (None, "standby", None)
+                    } else {
+                        tx.rollback()?;
+                        return Ok(AdmitResult::PoolFull);
+                    }
+                }
+            };
+
+        tx.execute(
+            "INSERT INTO pool_nodes (
+                slot_no, lane_id, provider_id, origin_attempt_id, proxy_client_id, delivery_kind,
+                proxy_host, proxy_port, edge_use_tls, edge_http_port, edge_https_port,
+                data_route_name, data_proxy_url, auth_token, exit_ip, exit_country, exit_region, exit_city,
+                exit_isp, exit_org, exit_as, exit_proxy, exit_hosting, latency_ms, google_204_ms,
+                x_200_ms, steady_mb_s, post_verdict, post_resi_prob, state, admitted_at, last_probed_at,
+                last_speed_test_at
+             ) VALUES (
+                ?1, ?2, ?3, ?4, ?5, ?6,
+                ?7, ?8, ?9, ?10, ?11,
+                ?12, ?13, ?14, ?15, ?16, ?17, ?18,
+                ?19, ?20, ?21, ?22, ?23, ?24, ?25,
+                ?26, ?27, ?28, ?29, ?30, ?31, ?31, ?31
+             )",
+            params![
+                target_slot,
+                node.lane_id,
+                node.provider_id,
+                node.origin_attempt_id,
+                node.proxy_client_id,
+                node.delivery_kind,
+                node.proxy_host,
+                node.proxy_port as i64,
+                i32::from(node.edge_use_tls),
+                node.edge_http_port.map(|v| v as i64),
+                node.edge_https_port.map(|v| v as i64),
+                node.data_route_name,
+                node.data_proxy_url.as_ref().map(|s| s.expose()),
+                node.auth_token.expose(),
+                node.exit_ip,
+                node.exit_country,
+                node.exit_region,
+                node.exit_city,
+                node.exit_isp,
+                node.exit_org,
+                node.exit_as,
+                i32::from(node.exit_proxy),
+                i32::from(node.exit_hosting),
+                node.latency_ms.map(|v| v as i64),
+                node.google_204_ms.map(|v| v as i64),
+                node.x_200_ms.map(|v| v as i64),
+                node.steady_mb_s,
+                node.post_verdict,
+                node.post_resi_prob,
+                target_state,
+                now,
+            ],
+        )?;
+        let id = tx.last_insert_rowid();
+        let lane_state = if target_state == "ready" {
+            "holding"
+        } else {
+            "standby"
+        };
+        tx.execute(
+            "UPDATE lanes SET state = ?2, last_error = NULL, updated_at = ?3 WHERE lane_id = ?1",
+            params![node.lane_id, lane_state, now],
+        )?;
+
+        let sql = format!("SELECT {SELECT_POOL_NODE_COLS} FROM pool_nodes WHERE id = ?1");
+        let inserted = tx.query_row(&sql, params![id], map_pool_node)?;
+        tx.commit()?;
+        match replaced_node {
+            Some(old) => Ok(AdmitResult::ReplacedSuspected {
+                admitted: inserted,
+                replaced: old,
+            }),
+            None => Ok(AdmitResult::Admitted(inserted)),
+        }
+    }
+
+    /// Promotes the oldest healthy warm `standby` node to immediately replace a `suspected_down` primary node.
+    pub fn promote_standby_for_suspected(
+        &self,
+        suspected_id: i64,
+    ) -> Result<Option<(PoolNodeRecord, PoolNodeRecord)>, ResiPoolError> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+
+        let sql_sus = format!(
+            "SELECT {SELECT_POOL_NODE_COLS} FROM pool_nodes
+             WHERE id = ?1 AND state = 'suspected_down' AND slot_no IS NOT NULL"
+        );
+        let Some(old): Option<PoolNodeRecord> =
+            tx.query_row(&sql_sus, params![suspected_id], map_pool_node).optional()?
+        else {
+            return Ok(None);
+        };
+        let sql_st = format!(
+            "SELECT {SELECT_POOL_NODE_COLS} FROM pool_nodes
+             WHERE state = 'standby' AND suspected_since IS NULL
+             ORDER BY id ASC LIMIT 1"
+        );
+        let Some(st): Option<PoolNodeRecord> =
+            tx.query_row(&sql_st, [], map_pool_node).optional()?
+        else {
+            return Ok(None);
+        };
+
+        let now = now_rfc3339();
+        let slot = old.slot_no.expect("checked IS NOT NULL") as i64;
+        tx.execute(
+            "UPDATE pool_nodes
+             SET state = 'dead', slot_no = NULL, retired_at = ?2,
+                 retire_reason = 'replaced_by_warm_standby'
+             WHERE id = ?1",
+            params![old.id, now],
+        )?;
+        tx.execute(
+            "UPDATE lanes
+             SET state = CASE WHEN state IN ('holding', 'observing', 'standby') THEN 'idle' ELSE state END,
+                 updated_at = ?2
+             WHERE lane_id = ?1",
+            params![old.lane_id, now],
+        )?;
+        tx.execute(
+            "UPDATE pool_nodes SET state = 'ready', slot_no = ?2, last_probed_at = ?3 WHERE id = ?1",
+            params![st.id, slot, now],
+        )?;
+        tx.execute(
+            "UPDATE lanes SET state = 'holding', updated_at = ?2 WHERE lane_id = ?1",
+            params![st.lane_id, now],
+        )?;
+        let sql_get = format!("SELECT {SELECT_POOL_NODE_COLS} FROM pool_nodes WHERE id = ?1");
+        let promoted = tx.query_row(&sql_get, params![st.id], map_pool_node)?;
+        tx.commit()?;
+        Ok(Some((promoted, old)))
     }
 
     pub fn promote_observe_to_ready(
@@ -284,7 +554,7 @@ impl Database {
         if let Some((ip, country, region, city, isp, org, asn)) = new_exit {
             conn.execute(
                 "UPDATE pool_nodes
-                 SET state = 'ready',
+                 SET state = CASE WHEN state = 'standby' THEN 'standby' ELSE 'ready' END,
                      suspected_since = NULL,
                      latency_ms = ?2,
                      last_probed_at = ?3,
@@ -301,7 +571,7 @@ impl Database {
         } else {
             conn.execute(
                 "UPDATE pool_nodes
-                 SET state = 'ready',
+                 SET state = CASE WHEN state = 'standby' THEN 'standby' ELSE 'ready' END,
                      suspected_since = NULL,
                      latency_ms = ?2,
                      last_probed_at = ?3
@@ -309,6 +579,36 @@ impl Database {
                 params![node_id, latency_ms as i64, now],
             )?;
         }
+        Ok(())
+    }
+
+    pub fn update_node_speed_test(
+        &self,
+        node_id: i64,
+        steady_mb_s: f64,
+    ) -> Result<(), ResiPoolError> {
+        let conn = self.lock()?;
+        let now = now_rfc3339();
+        conn.execute(
+            "UPDATE pool_nodes
+             SET steady_mb_s = ?2,
+                 last_speed_test_at = ?3
+             WHERE id = ?1",
+            params![node_id, steady_mb_s, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn mark_standby_suspected(&self, node_id: i64) -> Result<(), ResiPoolError> {
+        let conn = self.lock()?;
+        let now = now_rfc3339();
+        conn.execute(
+            "UPDATE pool_nodes
+             SET suspected_since = COALESCE(suspected_since, ?2),
+                 last_probed_at = ?2
+             WHERE id = ?1 AND state = 'standby'",
+            params![node_id, now],
+        )?;
         Ok(())
     }
 
@@ -380,7 +680,7 @@ impl Database {
         )?;
         tx.execute(
             "UPDATE lanes
-             SET state = CASE WHEN state IN ('holding', 'observing') THEN 'idle' ELSE state END,
+             SET state = CASE WHEN state IN ('holding', 'observing', 'standby') THEN 'idle' ELSE state END,
                  updated_at = ?2
              WHERE lane_id = ?1",
             params![node.lane_id, now],

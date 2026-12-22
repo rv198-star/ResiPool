@@ -30,6 +30,7 @@ pub struct SlotEntry {
     pub steady_mb_s: Option<f64>,
     pub admitted_at: String,
     pub last_probed_at: Option<String>,
+    pub last_speed_test_at: Option<String>,
 }
 
 impl SlotEntry {
@@ -70,6 +71,7 @@ impl SlotEntry {
             steady_mb_s: node.steady_mb_s,
             admitted_at: node.admitted_at.clone(),
             last_probed_at: node.last_probed_at.clone(),
+            last_speed_test_at: node.last_speed_test_at.clone(),
         }
     }
 }

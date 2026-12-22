@@ -1463,3 +1463,203 @@ async fn test_net_coffee_rejects_proxy_and_vpn_even_when_ip_api_is_clean() {
     assert!(!vpn_info.proxy);
     assert!(vpn_info.vpn, "net.coffee is_vpn=true must mark vpn=true");
 }
+
+#[tokio::test]
+async fn test_n_plus_2_standby_replace_keepalive_only_and_slow_speed_test_trigger() {
+    let ur_mock = MockServer::start().await;
+    let ip_mock = MockServer::start().await;
+
+    let ip_slot = Arc::new(Mutex::new("136.61.22.225".to_string()));
+    let speed_slot = Arc::new(Mutex::new(2_500_000usize));
+    let target_port = start_mock_target_server(ip_slot.clone(), speed_slot.clone()).await;
+
+    let mut behaviors = HashMap::new();
+    behaviors.insert("tok_p1".to_string(), ("136.61.22.225".to_string(), 2_500_000));
+    behaviors.insert("tok_st1".to_string(), ("73.10.20.99".to_string(), 2_500_000));
+    behaviors.insert("tok_st2".to_string(), ("73.10.20.100".to_string(), 2_500_000));
+    let alive = Arc::new(Mutex::new(true));
+    let edge_port = start_mock_urnetwork_edge(
+        Arc::new(behaviors),
+        ip_slot.clone(),
+        speed_slot.clone(),
+        Arc::new(Mutex::new(Vec::new())),
+        alive,
+    )
+    .await;
+
+    Mock::given(method("POST"))
+        .and(path("/network/remove-client"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+        .mount(&ur_mock)
+        .await;
+
+    let mut cfg = base_test_config(ur_mock.uri(), ip_mock.uri(), target_port);
+    cfg.general.target_watermark = 1;
+    cfg.general.standby_slots = 2;
+    cfg.probe.interval_secs = 300;
+    cfg.probe.jitter_secs = 45;
+    cfg.probe.speed_test_interval_mins = 60;
+    cfg.probe.speed_test_jitter_mins = 5;
+    let cfg = Arc::new(cfg);
+
+    let db = Database::open_in_memory().unwrap();
+    let lanes: Vec<ResolvedLane> = ["lane-1", "lane-2", "lane-3"]
+        .into_iter()
+        .map(|id| ResolvedLane {
+            lane_id: id.into(),
+            label: id.into(),
+            cred_source: "test".into(),
+            api_key: SecretString::new(format!("urn_test_{id}")),
+            enabled: true,
+            control_proxy: None,
+        })
+        .collect();
+    db.sync_lanes_from_config(&lanes).unwrap();
+    for pid in ["prov-1", "prov-2", "prov-3"] {
+        db.upsert_provider(&ProviderUpsert {
+            provider_id: pid.into(),
+            annotated_city: Some("Raleigh".into()),
+            annotated_region: Some("North Carolina".into()),
+            country_code: Some("US".into()),
+            provider_count: Some(2),
+            estimated_bps: Some(3_000_000),
+            tier: Some(1),
+            source_pool: "city:Raleigh,North Carolina".into(),
+        })
+        .unwrap();
+    }
+
+    let mk_node = |lane_id: &str, pid: &str, pcid: &str, tok: &str, ip: &str| NewPoolNode {
+        lane_id: lane_id.into(),
+        provider_id: pid.into(),
+        origin_attempt_id: None,
+        proxy_client_id: pcid.into(),
+        delivery_kind: "http_proxy".into(),
+        proxy_host: "127.0.0.1".into(),
+        proxy_port: edge_port,
+        edge_use_tls: false,
+        edge_http_port: Some(edge_port),
+        edge_https_port: None,
+        data_route_name: Some("direct".into()),
+        data_proxy_url: None,
+        auth_token: SecretString::new(tok),
+        exit_ip: ip.into(),
+        exit_country: "United States".into(),
+        exit_region: Some("North Carolina".into()),
+        exit_city: Some("Raleigh".into()),
+        exit_isp: Some("Google Fiber Inc.".into()),
+        exit_org: None,
+        exit_as: None,
+        exit_proxy: false,
+        exit_hosting: false,
+        latency_ms: Some(100),
+        google_204_ms: None,
+        x_200_ms: None,
+        steady_mb_s: Some(2.0),
+        post_verdict: Some("keep".into()),
+        post_resi_prob: None,
+        state: "ready".into(),
+    };
+
+    // 1) Admit primary slot 1 (lane-1)
+    let slot_table = SlotTable::new(1, 18001);
+    let coord = Coordinator::new(
+        cfg.clone(),
+        lanes,
+        db.clone(),
+        slot_table.clone(),
+        Arc::new(IpApiClient::new(ip_mock.uri())),
+        ResilientScorer::from_config(&cfg, db.clone()),
+        NotifierManager::from_config(&cfg.notify, db.clone()),
+    )
+    .unwrap();
+    let r1 = db
+        .admit_or_replace_suspected_atomic(
+            &mk_node("lane-1", "prov-1", "pc-1", "tok_p1", "136.61.22.225"),
+            1,
+            2,
+            1,
+        )
+        .unwrap();
+    let p1_id = match r1 {
+        resipool::db::repo_pool::AdmitResult::Admitted(n) => {
+            assert_eq!(n.state, "ready");
+            assert_eq!(n.slot_no, Some(1));
+            n.id
+        }
+        other => panic!("expected Admitted ready, got {other:?}"),
+    };
+    assert!(!coord.is_screening_needed().unwrap());
+
+    // 2) Mark primary slot 1 suspected_down -> N+2 screening MUST turn ON immediately!
+    db.mark_node_suspected_down(p1_id).unwrap();
+    assert!(coord.is_screening_needed().unwrap());
+
+    // 3) While slot 1 is still suspected_down, lane-2 finishes -> MUST immediately replace slot 1!
+    let r2 = db
+        .admit_or_replace_suspected_atomic(
+            &mk_node("lane-2", "prov-2", "pc-2", "tok_st1", "73.10.20.99"),
+            1,
+            2,
+            1,
+        )
+        .unwrap();
+    match r2 {
+        resipool::db::repo_pool::AdmitResult::ReplacedSuspected { admitted, replaced } => {
+            assert_eq!(admitted.slot_no, Some(1));
+            assert_eq!(admitted.lane_id, "lane-2");
+            assert_eq!(replaced.id, p1_id);
+        }
+        other => panic!("expected ReplacedSuspected, got {other:?}"),
+    }
+    assert_eq!(db.get_lane("lane-1").unwrap().unwrap().state, "idle");
+    assert_eq!(db.get_lane("lane-2").unwrap().unwrap().state, "holding");
+
+    // 4) If primary is healthy (recovered) when lane-3 finishes -> MUST be kept as warm standby!
+    let r3 = db
+        .admit_or_replace_suspected_atomic(
+            &mk_node("lane-3", "prov-3", "pc-3", "tok_st2", "73.10.20.100"),
+            1,
+            2,
+            1,
+        )
+        .unwrap();
+    match r3 {
+        resipool::db::repo_pool::AdmitResult::Admitted(st) => {
+            assert_eq!(st.state, "standby");
+            assert_eq!(st.slot_no, None);
+        }
+        other => panic!("expected Admitted standby, got {other:?}"),
+    }
+    assert_eq!(db.count_standby_nodes().unwrap(), 1);
+    assert_eq!(db.get_lane("lane-3").unwrap().unwrap().state, "standby");
+    // Standby must NEVER be picked as an idle lane for screening!
+    let idle = db.pick_idle_lanes_for_screening(20, 5).unwrap();
+    assert_eq!(idle, vec!["lane-1"]);
+
+    // 5) Periodic speed test MUST skip standby nodes!
+    coord.sync_slot_table_and_delivery();
+    let tested = coord.run_speed_test_cycle(Some(1)).await.unwrap();
+    assert_eq!(tested, 1);
+
+    // 6) Simulate slow/incomplete speed test (< min_speed_test_bytes) on primary slot 1:
+    //    MUST mark suspected_down and IMMEDIATELY promote warm standby (lane-3) into slot 1!
+    let mut bad_behaviors = HashMap::new();
+    bad_behaviors.insert("tok_st1".to_string(), ("73.10.20.99".to_string(), 100_000usize)); // < 2MB min!
+    let slow_edge = start_mock_urnetwork_edge(
+        Arc::new(bad_behaviors),
+        ip_slot,
+        speed_slot,
+        Arc::new(Mutex::new(Vec::new())),
+        Arc::new(Mutex::new(true)),
+    )
+    .await;
+    let cur = db.get_active_node_by_slot(1).unwrap().unwrap();
+    db.update_node_data_route(cur.id, slow_edge, false, "direct", None).unwrap();
+
+    coord.run_speed_test_cycle(Some(1)).await.unwrap();
+    let after = db.get_active_node_by_slot(1).unwrap().unwrap();
+    assert_eq!(after.lane_id, "lane-3", "warm standby must immediately replace slow primary slot");
+    assert_eq!(after.state, "ready");
+    assert_eq!(db.count_standby_nodes().unwrap(), 0);
+}

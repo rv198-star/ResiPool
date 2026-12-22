@@ -77,6 +77,7 @@ fn ensure_pool_node_route_columns(conn: &Connection) -> Result<(), ResiPoolError
         ("edge_https_port", "INTEGER"),
         ("data_route_name", "TEXT"),
         ("data_proxy_url", "TEXT"),
+        ("last_speed_test_at", "TEXT"),
     ];
     for (name, spec) in additions {
         if !cols.contains(name) {
@@ -232,6 +233,7 @@ pub struct PoolNodeRecord {
     pub state: String,
     pub admitted_at: String,
     pub last_probed_at: Option<String>,
+    pub last_speed_test_at: Option<String>,
     pub suspected_since: Option<String>,
     pub retired_at: Option<String>,
     pub retire_reason: Option<String>,

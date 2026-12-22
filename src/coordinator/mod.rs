@@ -4,12 +4,13 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
-use chrono::{Duration as ChronoDuration, Utc};
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use rand::Rng;
 use tokio::sync::{mpsc, watch, Mutex};
 
 use crate::api::CoordinatorCommand;
 use crate::config::{Config, ResolvedLane};
+use crate::db::repo_pool::AdmitResult;
 use crate::db::{parse_dt, Database, NewAttempt, NewPoolNode};
 use crate::delivery::write_delivery_files;
 use crate::error::{CooldownReason, ResiPoolError, UrNetworkError};
@@ -25,6 +26,7 @@ use crate::scorer::{
 };
 use crate::secret::SecretString;
 use crate::urnetwork::client::UrNetworkClient;
+use crate::urnetwork::tunnel::{fetch_via_tunnel, UpstreamProxySpec};
 
 #[derive(Clone)]
 pub struct Coordinator {
@@ -38,6 +40,10 @@ pub struct Coordinator {
     lane_control_proxies: Arc<HashMap<String, Option<SecretString>>>,
     lane_labels: Arc<HashMap<String, String>>,
     screening_lock: Arc<Mutex<()>>,
+    /// Per-node randomized next keepalive due time (avoids thundering herd).
+    next_probe_at: Arc<Mutex<HashMap<i64, DateTime<Utc>>>>,
+    /// Per-node randomized next 4MB speed-test due time (active `ready` slots only; never `standby`).
+    next_speed_test_at: Arc<Mutex<HashMap<i64, DateTime<Utc>>>>,
 }
 
 impl Coordinator {
@@ -79,9 +85,62 @@ impl Coordinator {
             lane_control_proxies: Arc::new(control_proxies),
             lane_labels: Arc::new(labels),
             screening_lock: Arc::new(Mutex::new(())),
+            next_probe_at: Arc::new(Mutex::new(HashMap::new())),
+            next_speed_test_at: Arc::new(Mutex::new(HashMap::new())),
         };
         coord.sync_slot_table_and_delivery();
         Ok(coord)
+    }
+
+    /// Computes whether screening is currently required under the N+2 scheme:
+    /// - Always screen when primary slots (`ready` + `suspected_down`) < `target_watermark`.
+    /// - When any primary slot is `suspected_down`, immediately activate up to `standby_slots`
+    ///   warm backup screening to find replacements (or keep as keepalive-only standby if recovered).
+    pub fn is_screening_needed(&self) -> Result<bool, ResiPoolError> {
+        let ready_slots = self.db.count_ready_nodes()?;
+        if ready_slots < self.cfg.general.target_watermark {
+            return Ok(true);
+        }
+        let suspected = self.db.count_suspected_down_nodes()?;
+        if suspected > 0 {
+            let standby = self.db.count_standby_nodes()?;
+            if standby < self.cfg.general.standby_slots {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn next_jittered_probe_at(&self, now: DateTime<Utc>, initial: bool) -> DateTime<Utc> {
+        let base = self.cfg.probe.interval_secs.max(30) as i64;
+        if initial {
+            let offset = rand::thread_rng().gen_range(10..=base.max(10));
+            now + ChronoDuration::seconds(offset)
+        } else {
+            let jitter = self.cfg.probe.jitter_secs as i64;
+            let delta = if jitter > 0 {
+                rand::thread_rng().gen_range(-jitter..=jitter)
+            } else {
+                0
+            };
+            now + ChronoDuration::seconds((base + delta).max(30))
+        }
+    }
+
+    fn next_jittered_speed_test_at(&self, now: DateTime<Utc>, initial: bool) -> DateTime<Utc> {
+        let base = (self.cfg.probe.speed_test_interval_mins.max(1) * 60) as i64;
+        if initial {
+            let offset = rand::thread_rng().gen_range(60..=base.max(60));
+            now + ChronoDuration::seconds(offset)
+        } else {
+            let jitter = (self.cfg.probe.speed_test_jitter_mins * 60) as i64;
+            let delta = if jitter > 0 {
+                rand::thread_rng().gen_range(-jitter..=jitter)
+            } else {
+                0
+            };
+            now + ChronoDuration::seconds((base + delta).max(60))
+        }
     }
 
     pub fn sync_slot_table_and_delivery(&self) {
@@ -103,11 +162,11 @@ impl Coordinator {
         let _guard = self.screening_lock.lock().await;
 
         let ready_now = self.db.count_ready_nodes()?;
-        if ready_now >= self.cfg.general.target_watermark {
+        if !self.is_screening_needed()? {
             tracing::debug!(
                 ready = ready_now,
                 target = self.cfg.general.target_watermark,
-                "watermark reached; screening skipped"
+                "watermark reached and no unbacked suspected_down slots; screening skipped"
             );
             return Ok(0);
         }
@@ -270,8 +329,8 @@ impl Coordinator {
         let mut attempts_this_round = 0u32;
 
         loop {
-            // Stop immediately if target watermark already satisfied
-            if self.db.count_ready_nodes().unwrap_or(0) >= self.cfg.general.target_watermark {
+            // Stop immediately if target watermark & any needed N+2 standby slots are satisfied
+            if !self.is_screening_needed().unwrap_or(false) {
                 let _ = self.db.set_lane_state(lane_id, "idle", None);
                 break;
             }
@@ -647,12 +706,25 @@ impl Coordinator {
                         state: node_state.into(),
                     };
 
-                    match self.db.admit_pool_node_atomic(
+                    match self.db.admit_or_replace_suspected_atomic(
                         &new_node,
                         self.cfg.general.target_watermark,
+                        self.cfg.general.standby_slots,
                         self.cfg.general.max_observe_nodes,
                     ) {
-                        Ok(Some(admitted)) => {
+                        Ok(AdmitResult::Admitted(admitted)) => {
+                            let now = Utc::now();
+                            {
+                                let mut pmap = self.next_probe_at.lock().await;
+                                pmap.insert(admitted.id, self.next_jittered_probe_at(now, false));
+                            }
+                            if admitted.state == "ready" {
+                                let mut smap = self.next_speed_test_at.lock().await;
+                                smap.insert(
+                                    admitted.id,
+                                    self.next_jittered_speed_test_at(now, false),
+                                );
+                            }
                             tracing::info!(
                                 lane_id,
                                 slot = ?admitted.slot_no,
@@ -669,11 +741,47 @@ impl Coordinator {
                             admitted_here += 1;
                             break;
                         }
-                        Ok(None) => {
-                            // Watermark filled concurrently by another lane -> release cleanly!
+                        Ok(AdmitResult::ReplacedSuspected { admitted, replaced }) => {
+                            let now = Utc::now();
+                            {
+                                let mut pmap = self.next_probe_at.lock().await;
+                                pmap.remove(&replaced.id);
+                                pmap.insert(admitted.id, self.next_jittered_probe_at(now, false));
+                            }
+                            {
+                                let mut smap = self.next_speed_test_at.lock().await;
+                                smap.remove(&replaced.id);
+                                smap.insert(
+                                    admitted.id,
+                                    self.next_jittered_speed_test_at(now, false),
+                                );
+                            }
+                            if let Some(old_client) = self.clients.get(&replaced.lane_id) {
+                                let _ = old_client.remove_client(&replaced.proxy_client_id).await;
+                            }
+                            let _ = self.db.set_provider_cooldown(
+                                &replaced.provider_id,
+                                CooldownReason::Unstable,
+                                self.cfg.cooldown_hours.too_slow_or_unstable,
+                            );
+                            tracing::info!(
+                                slot = ?admitted.slot_no,
+                                new_lane = %admitted.lane_id,
+                                new_ip = %admitted.exit_ip,
+                                old_lane = %replaced.lane_id,
+                                old_ip = %replaced.exit_ip,
+                                data_route = ?admitted.data_route_name,
+                                "immediately replaced unrecovered suspected_down slot with fresh node"
+                            );
+                            self.sync_slot_table_and_delivery();
+                            admitted_here += 1;
+                            break;
+                        }
+                        Ok(AdmitResult::PoolFull) => {
+                            // Watermark & standby pool filled concurrently -> release cleanly!
                             tracing::info!(
                                 lane_id,
-                                "watermark filled concurrently; releasing extra proxy"
+                                "watermark and standby slots filled concurrently; releasing extra proxy"
                             );
                             let _ = client.remove_client(&proxy_client_id).await;
                             let _ = self.db.set_lane_state(lane_id, "idle", None);
@@ -693,8 +801,9 @@ impl Coordinator {
         admitted_here
     }
 
-    /// Probes active pool nodes (`ready`, `suspected_down`, `observe`).
-    /// When `forced_slot` is `None`, only probes nodes whose schedule interval has elapsed.
+    /// Probes active pool nodes (`ready`, `suspected_down`, `standby`, `observe`) with per-node
+    /// randomized jitter (`interval_secs ± jitter_secs`). When a primary transitions to
+    /// `suspected_down`, immediately activates warm standby promotion or N+2 backup screening.
     pub async fn run_probe_cycle(
         &self,
         forced_slot: Option<usize>,
@@ -707,6 +816,7 @@ impl Coordinator {
 
         let mut probed = 0usize;
         let mut removed = 0usize;
+        let mut trigger_standby_screen = false;
 
         for node in nodes {
             if let Some(target_slot) = forced_slot {
@@ -714,16 +824,17 @@ impl Coordinator {
                     continue;
                 }
             } else {
-                // Check schedule interval
                 let due = match node.state.as_str() {
-                    "ready" => {
-                        let last = node.last_probed_at.as_deref().and_then(parse_dt);
-                        match last {
-                            Some(t) => {
-                                now - t
-                                    >= ChronoDuration::hours(self.cfg.probe.interval_hours as i64)
+                    "ready" | "standby" => {
+                        let mut map = self.next_probe_at.lock().await;
+                        match map.get(&node.id).copied() {
+                            Some(t) => now >= t,
+                            None => {
+                                // First time seen after boot: assign randomized staggered offset.
+                                let t = self.next_jittered_probe_at(now, true);
+                                map.insert(node.id, t);
+                                false
                             }
-                            None => true,
                         }
                     }
                     "suspected_down" => {
@@ -798,12 +909,21 @@ impl Coordinator {
                             nr.data_proxy_url.as_ref(),
                         );
                     }
+                    {
+                        let mut map = self.next_probe_at.lock().await;
+                        map.insert(node.id, self.next_jittered_probe_at(Utc::now(), false));
+                    }
                     if node.state == "observe" {
                         match self
                             .db
                             .promote_observe_to_ready(node.id, self.cfg.general.target_watermark)?
                         {
                             Some(promoted) => {
+                                let mut smap = self.next_speed_test_at.lock().await;
+                                smap.insert(
+                                    promoted.id,
+                                    self.next_jittered_speed_test_at(Utc::now(), true),
+                                );
                                 tracing::info!(
                                     node_id = node.id,
                                     slot = ?promoted.slot_no,
@@ -811,7 +931,6 @@ impl Coordinator {
                                 );
                             }
                             None => {
-                                // Pool already full -> release observe node
                                 if let Some(c) = self.clients.get(&node.lane_id) {
                                     let _ = c.remove_client(&node.proxy_client_id).await;
                                 }
@@ -834,18 +953,85 @@ impl Coordinator {
                                 Some(i.asn.as_str()),
                             )
                         });
+                        if node.state == "suspected_down" {
+                            tracing::info!(
+                                node_id = node.id,
+                                slot = ?node.slot_no,
+                                "suspected_down node recovered; keeping any warm standby nodes"
+                            );
+                        }
                         let _ = self.db.update_node_probe_ok(node.id, latency_ms, exit_tuple);
                     }
                 }
                 ProbeOutcome::Failed { reason } => {
-                    if node.state == "ready" && !force_confirm_suspected {
+                    if node.state == "standby" {
+                        if node.suspected_since.is_none() && !force_confirm_suspected {
+                            tracing::warn!(
+                                node_id = node.id,
+                                lane_id = %node.lane_id,
+                                reason = %reason,
+                                "standby keepalive failed; marking suspected for recheck"
+                            );
+                            let _ = self.db.mark_standby_suspected(node.id);
+                            let mut map = self.next_probe_at.lock().await;
+                            map.insert(node.id, self.next_jittered_probe_at(Utc::now(), false));
+                        } else {
+                            tracing::warn!(
+                                node_id = node.id,
+                                lane_id = %node.lane_id,
+                                reason = %reason,
+                                "standby keepalive confirmation failed; removing standby node"
+                            );
+                            self.next_probe_at.lock().await.remove(&node.id);
+                            if let Some(c) = self.clients.get(&node.lane_id) {
+                                let _ = c.remove_client(&node.proxy_client_id).await;
+                            }
+                            let _ = self.db.deactivate_pool_node(node.id, "dead", &reason);
+                            let _ = self.db.set_provider_cooldown(
+                                &node.provider_id,
+                                CooldownReason::Unstable,
+                                self.cfg.cooldown_hours.too_slow_or_unstable,
+                            );
+                            removed += 1;
+                        }
+                    } else if node.state == "ready" && !force_confirm_suspected {
                         tracing::warn!(
                             node_id = node.id,
                             slot = ?node.slot_no,
                             reason = %reason,
-                            "probe failed; marking suspected_down for confirmation retry"
+                            "probe failed; marking suspected_down and activating N+2 standby replacement"
                         );
                         let _ = self.db.mark_node_suspected_down(node.id);
+                        // If a healthy warm standby already exists, promote it immediately!
+                        if let Ok(Some((promoted, old))) =
+                            self.db.promote_standby_for_suspected(node.id)
+                        {
+                            let mut pmap = self.next_probe_at.lock().await;
+                            pmap.remove(&old.id);
+                            pmap.insert(promoted.id, self.next_jittered_probe_at(Utc::now(), false));
+                            drop(pmap);
+                            let mut smap = self.next_speed_test_at.lock().await;
+                            smap.remove(&old.id);
+                            smap.insert(promoted.id, self.next_jittered_speed_test_at(Utc::now(), true));
+                            drop(smap);
+                            if let Some(c) = self.clients.get(&old.lane_id) {
+                                let _ = c.remove_client(&old.proxy_client_id).await;
+                            }
+                            let _ = self.db.set_provider_cooldown(
+                                &old.provider_id,
+                                CooldownReason::Unstable,
+                                self.cfg.cooldown_hours.too_slow_or_unstable,
+                            );
+                            tracing::info!(
+                                slot = ?promoted.slot_no,
+                                new_lane = %promoted.lane_id,
+                                new_ip = %promoted.exit_ip,
+                                old_lane = %old.lane_id,
+                                "warm standby immediately replaced suspected_down slot"
+                            );
+                        } else {
+                            trigger_standby_screen = true;
+                        }
                     } else {
                         tracing::warn!(
                             node_id = node.id,
@@ -856,6 +1042,8 @@ impl Coordinator {
                         if let Some(slot) = node.slot_no {
                             self.slot_table.clear(slot);
                         }
+                        self.next_probe_at.lock().await.remove(&node.id);
+                        self.next_speed_test_at.lock().await.remove(&node.id);
                         if let Some(c) = self.clients.get(&node.lane_id) {
                             let _ = c.remove_client(&node.proxy_client_id).await;
                         }
@@ -873,6 +1061,13 @@ impl Coordinator {
 
         self.sync_slot_table_and_delivery();
 
+        if trigger_standby_screen {
+            let coord = self.clone();
+            tokio::spawn(async move {
+                let _ = coord.run_screening_round(None).await;
+            });
+        }
+
         if removed > 0 && self.db.count_ready_nodes()? == 0 {
             self.notifier
                 .notify(AlertEvent {
@@ -888,6 +1083,162 @@ impl Coordinator {
         }
 
         Ok(format!("probed={probed}, removed={removed}"))
+    }
+
+    /// Periodic 4MB speed test with per-node randomized jitter.
+    /// ONLY runs on active `ready` primary slots — explicitly skips `standby`, `observe`, and `suspected_down`.
+    pub async fn run_speed_test_cycle(&self, forced_slot: Option<usize>) -> Result<usize, ResiPoolError> {
+        if self.cfg.probe.speed_test_interval_mins == 0 && forced_slot.is_none() {
+            return Ok(0);
+        }
+        let nodes = self.db.list_active_pool_nodes()?;
+        let now = Utc::now();
+        let conn_to = Duration::from_secs(self.cfg.verify.connect_timeout_secs);
+        let speed_to = Duration::from_secs(self.cfg.verify.speed_test_timeout_secs);
+        let max_read = (self.cfg.verify.min_speed_test_bytes * 2).max(4_500_000);
+        let mut tested = 0usize;
+        let mut trigger_standby_screen = false;
+
+        for node in nodes {
+            // Warm standby slots ONLY run lightweight keepalive — NEVER periodic 4MB speed tests!
+            if node.state != "ready" || node.slot_no.is_none() {
+                continue;
+            }
+            if let Some(target_slot) = forced_slot {
+                if node.slot_no != Some(target_slot) {
+                    continue;
+                }
+            } else {
+                let mut map = self.next_speed_test_at.lock().await;
+                let due = match map.get(&node.id).copied() {
+                    Some(t) => now >= t,
+                    None => {
+                        let t = self.next_jittered_speed_test_at(now, true);
+                        map.insert(node.id, t);
+                        false
+                    }
+                };
+                if !due {
+                    continue;
+                }
+            }
+
+            tested += 1;
+            let spec = UpstreamProxySpec {
+                proxy_host: node.proxy_host.clone(),
+                proxy_port: node.proxy_port,
+                use_tls: node.edge_use_tls,
+                auth_token: node.auth_token.clone(),
+                data_proxy: node.data_proxy_url.clone(),
+            };
+            let fail_reason: Option<String> = match fetch_via_tunnel(
+                &spec,
+                &self.cfg.verify.speed_test_url,
+                conn_to,
+                speed_to,
+                max_read,
+            )
+            .await
+            {
+                Ok(sp) if sp.status == 200 && sp.bytes_read >= self.cfg.verify.min_speed_test_bytes => {
+                    let mb_s = sp.steady_mb_per_sec();
+                    let _ = self.db.update_node_speed_test(node.id, mb_s);
+                    if mb_s * 1_000_000.0 < self.cfg.verify.min_speed_bytes_per_sec as f64 {
+                        let msg = format!(
+                            "speed={:.2}Mbps < min {:.2}Mbps",
+                            mb_s * 8.0,
+                            self.cfg.verify.min_speed_bytes_per_sec as f64 * 8.0 / 1_000_000.0
+                        );
+                        tracing::warn!(
+                            slot = ?node.slot_no,
+                            exit_ip = %node.exit_ip,
+                            route = ?node.data_route_name,
+                            reason = %msg,
+                            "periodic 4MB speed test below threshold; marking suspected_down"
+                        );
+                        Some(msg)
+                    } else {
+                        tracing::info!(
+                            slot = ?node.slot_no,
+                            exit_ip = %node.exit_ip,
+                            route = ?node.data_route_name,
+                            steady_mbps = format!("{:.2}", mb_s * 8.0),
+                            "periodic 4MB speed test completed"
+                        );
+                        None
+                    }
+                }
+                Ok(sp) => {
+                    let msg = format!("speed test incomplete: HTTP {} bytes={}", sp.status, sp.bytes_read);
+                    tracing::warn!(
+                        slot = ?node.slot_no,
+                        exit_ip = %node.exit_ip,
+                        reason = %msg,
+                        "periodic 4MB speed test incomplete; marking suspected_down"
+                    );
+                    Some(msg)
+                }
+                Err(e) => {
+                    let msg = format!("speed test error: {e}");
+                    tracing::warn!(
+                        slot = ?node.slot_no,
+                        exit_ip = %node.exit_ip,
+                        reason = %msg,
+                        "periodic 4MB speed test failed; marking suspected_down"
+                    );
+                    Some(msg)
+                }
+            };
+
+            if fail_reason.is_some() {
+                let _ = self.db.mark_node_suspected_down(node.id);
+                if let Ok(Some((promoted, old))) =
+                    self.db.promote_standby_for_suspected(node.id)
+                {
+                    let mut pmap = self.next_probe_at.lock().await;
+                    pmap.remove(&old.id);
+                    pmap.insert(promoted.id, self.next_jittered_probe_at(Utc::now(), false));
+                    drop(pmap);
+                    let mut smap = self.next_speed_test_at.lock().await;
+                    smap.remove(&old.id);
+                    smap.insert(promoted.id, self.next_jittered_speed_test_at(Utc::now(), true));
+                    drop(smap);
+                    if let Some(c) = self.clients.get(&old.lane_id) {
+                        let _ = c.remove_client(&old.proxy_client_id).await;
+                    }
+                    let _ = self.db.set_provider_cooldown(
+                        &old.provider_id,
+                        CooldownReason::TooSlow,
+                        self.cfg.cooldown_hours.too_slow_or_unstable,
+                    );
+                    tracing::info!(
+                        slot = ?promoted.slot_no,
+                        new_lane = %promoted.lane_id,
+                        new_ip = %promoted.exit_ip,
+                        old_lane = %old.lane_id,
+                        "warm standby immediately replaced slow/failed suspected_down slot"
+                    );
+                } else {
+                    trigger_standby_screen = true;
+                }
+            }
+
+            self.next_speed_test_at
+                .lock()
+                .await
+                .insert(node.id, self.next_jittered_speed_test_at(Utc::now(), false));
+        }
+
+        if tested > 0 {
+            self.sync_slot_table_and_delivery();
+        }
+        if trigger_standby_screen {
+            let coord = self.clone();
+            tokio::spawn(async move {
+                let _ = coord.run_screening_round(None).await;
+            });
+        }
+        Ok(tested)
     }
 
     pub async fn retire_slot(&self, slot: usize, rescreen: bool) -> Result<String, String> {
@@ -954,7 +1305,7 @@ impl Coordinator {
             });
         }
 
-        let mut tick = tokio::time::interval(Duration::from_secs(60));
+        let mut tick = tokio::time::interval(Duration::from_secs(15));
         loop {
             tokio::select! {
                 _ = shutdown_rx.changed() => {
@@ -995,7 +1346,10 @@ impl Coordinator {
                     if let Err(e) = self.run_probe_cycle(None, false).await {
                         tracing::warn!(error = %e, "periodic probe cycle error");
                     }
-                    if self.db.count_ready_nodes().unwrap_or(0) < self.cfg.general.target_watermark {
+                    if let Err(e) = self.run_speed_test_cycle(None).await {
+                        tracing::warn!(error = %e, "periodic speed test cycle error");
+                    }
+                    if self.is_screening_needed().unwrap_or(false) {
                         let coord = self.clone();
                         tokio::spawn(async move {
                             let _ = coord.run_screening_round(None).await;

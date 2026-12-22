@@ -64,10 +64,10 @@ pub async fn reconcile_all_lanes(
         if let Some(node) = local_active {
             if remote_ids.contains(&node.proxy_client_id) {
                 expected_remote_id = Some(node.proxy_client_id.clone());
-                let lane_state = if node.state == "observe" {
-                    "observing"
-                } else {
-                    "holding"
+                let lane_state = match node.state.as_str() {
+                    "observe" => "observing",
+                    "standby" => "standby",
+                    _ => "holding",
                 };
                 let _ = db.set_lane_state(&lane.lane_id, lane_state, None);
                 report.preserved_nodes += 1;
@@ -81,7 +81,7 @@ pub async fn reconcile_all_lanes(
                 let _ = db.deactivate_pool_node(node.id, "dead", "remote_missing_on_boot");
                 report.deactivated_missing += 1;
             }
-        } else if lane.state == "holding" || lane.state == "observing" || lane.state == "screening" {
+        } else if matches!(lane.state.as_str(), "holding" | "observing" | "screening" | "standby") {
             let _ = db.set_lane_state(&lane.lane_id, "idle", None);
         }
 

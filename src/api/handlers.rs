@@ -61,14 +61,33 @@ pub struct ProxySlotDto {
     pub metrics: Option<MetricsDto>,
     pub admitted_at: Option<String>,
     pub last_probed_at: Option<String>,
+    pub last_speed_test_at: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct StandbyNodeDto {
+    pub lane_id: String,
+    pub data_route: Option<String>,
+    pub edge_tls: bool,
+    pub exit_ip: String,
+    pub location: LocationDto,
+    pub isp: Option<String>,
+    pub latency_ms: Option<u64>,
+    pub bandwidth_mbps: Option<f64>,
+    pub admitted_at: String,
+    pub last_probed_at: Option<String>,
+    pub suspected: bool,
 }
 
 #[derive(Debug, Serialize)]
 pub struct ProxiesListResponse {
     pub target_watermark: usize,
     pub ready_count: usize,
+    pub standby_slots: usize,
+    pub standby_count: usize,
     pub proxy_advertise_host: String,
     pub slots: Vec<ProxySlotDto>,
+    pub standby: Vec<StandbyNodeDto>,
 }
 
 fn build_slot_dto(
@@ -117,6 +136,7 @@ fn build_slot_dto(
             }),
             admitted_at: Some(e.admitted_at.clone()),
             last_probed_at: e.last_probed_at.clone(),
+            last_speed_test_at: e.last_speed_test_at.clone(),
         }
     } else {
         ProxySlotDto {
@@ -138,6 +158,7 @@ fn build_slot_dto(
             metrics: None,
             admitted_at: None,
             last_probed_at: None,
+            last_speed_test_at: None,
         }
     }
 }
@@ -159,11 +180,35 @@ pub async fn list_proxies(State(state): State<ApiState>) -> impl IntoResponse {
             build_slot_dto(&state.cfg.proxy.advertise_host, slot, port, entry.as_ref())
         })
         .collect();
+    let standby_rows = state.db.list_standby_nodes().unwrap_or_default();
+    let standby: Vec<StandbyNodeDto> = standby_rows
+        .into_iter()
+        .map(|n| StandbyNodeDto {
+            lane_id: n.lane_id,
+            data_route: n.data_route_name,
+            edge_tls: n.edge_use_tls,
+            exit_ip: n.exit_ip,
+            location: LocationDto {
+                country: n.exit_country,
+                region: n.exit_region,
+                city: n.exit_city,
+            },
+            isp: n.exit_isp,
+            latency_ms: n.latency_ms,
+            bandwidth_mbps: n.steady_mb_s.map(|v| (v * 8.0 * 100.0).round() / 100.0),
+            admitted_at: n.admitted_at,
+            last_probed_at: n.last_probed_at,
+            suspected: n.suspected_since.is_some(),
+        })
+        .collect();
     Json(ProxiesListResponse {
         target_watermark: state.slot_table.target_watermark(),
         ready_count,
+        standby_slots: state.cfg.general.standby_slots,
+        standby_count: standby.len(),
         proxy_advertise_host: state.cfg.proxy.advertise_host.clone(),
         slots,
+        standby,
     })
 }
 
@@ -189,6 +234,8 @@ pub async fn get_status(State(state): State<ApiState>) -> impl IntoResponse {
     let global_used = state.db.count_global_attempts_today().unwrap_or(0);
     let scorer_usage = state.db.get_scorer_usage_today().ok();
     let observe_count = state.db.count_observe_nodes().unwrap_or(0);
+    let standby_count = state.db.count_standby_nodes().unwrap_or(0);
+    let suspected_down_count = state.db.count_suspected_down_nodes().unwrap_or(0);
 
     let lane_views: Vec<_> = lanes
         .into_iter()
@@ -214,7 +261,14 @@ pub async fn get_status(State(state): State<ApiState>) -> impl IntoResponse {
     Json(json!({
         "target_watermark": state.slot_table.target_watermark(),
         "ready_count": state.slot_table.ready_count(),
+        "standby_slots": state.cfg.general.standby_slots,
+        "standby_count": standby_count,
+        "suspected_down_count": suspected_down_count,
         "observe_count": observe_count,
+        "probe_interval_secs": state.cfg.probe.interval_secs,
+        "probe_jitter_secs": state.cfg.probe.jitter_secs,
+        "speed_test_interval_mins": state.cfg.probe.speed_test_interval_mins,
+        "speed_test_jitter_mins": state.cfg.probe.speed_test_jitter_mins,
         "global_attempts_today": global_used,
         "global_daily_limit": state.cfg.quota.global_daily_max_attempts,
         "scorer_mode": format!("{:?}", state.cfg.scorer.mode).to_lowercase(),
