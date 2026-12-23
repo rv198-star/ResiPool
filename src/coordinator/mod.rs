@@ -1085,8 +1085,16 @@ impl Coordinator {
         Ok(format!("probed={probed}, removed={removed}"))
     }
 
-    /// Periodic 4MB speed test with per-node randomized jitter.
-    /// ONLY runs on active `ready` primary slots — explicitly skips `standby`, `observe`, and `suspected_down`.
+    /// Periodic 4MB speed test with per-node randomized jitter (`60m ± 5m`).
+    /// Runs on active `ready` primary slots and `suspected_down (reason=slow)` slots — explicitly
+    /// skips `standby`, `observe`, and `suspected_down (reason=offline)`.
+    ///
+    /// Retention policy (route-first, 2-strike debounce):
+    /// 1. If current route measures >= `speed_test_min_bytes_per_sec` (default 3 Mbps): reset strikes, recover if `slow`.
+    /// 2. Else try all alternate data-plane routes (`direct` HTTPS + relays) on the SAME exit IP;
+    ///    if any alternate route hits >= 3 Mbps, switch route in place (0 quota burned) and reset strikes.
+    /// 3. Only if all routes are slow, increment `slow_speed_strikes`; once `>= speed_test_fail_strikes` (default 2),
+    ///    mark `suspected_down (reason=slow)` and immediately promote warm standby or kick off N+2 screening.
     pub async fn run_speed_test_cycle(&self, forced_slot: Option<usize>) -> Result<usize, ResiPoolError> {
         if self.cfg.probe.speed_test_interval_mins == 0 && forced_slot.is_none() {
             return Ok(0);
@@ -1096,12 +1104,17 @@ impl Coordinator {
         let conn_to = Duration::from_secs(self.cfg.verify.connect_timeout_secs);
         let speed_to = Duration::from_secs(self.cfg.verify.speed_test_timeout_secs);
         let max_read = (self.cfg.verify.min_speed_test_bytes * 2).max(4_500_000);
+        let min_bps = self.cfg.probe.speed_test_min_bytes_per_sec as f64;
+        let max_strikes = self.cfg.probe.speed_test_fail_strikes.max(1);
         let mut tested = 0usize;
         let mut trigger_standby_screen = false;
 
         for node in nodes {
             // Warm standby slots ONLY run lightweight keepalive — NEVER periodic 4MB speed tests!
-            if node.state != "ready" || node.slot_no.is_none() {
+            let eligible_state = node.state == "ready"
+                || (node.state == "suspected_down"
+                    && node.suspected_reason.as_deref() == Some("slow"));
+            if !eligible_state || node.slot_no.is_none() {
                 continue;
             }
             if let Some(target_slot) = forced_slot {
@@ -1131,95 +1144,176 @@ impl Coordinator {
                 auth_token: node.auth_token.clone(),
                 data_proxy: node.data_proxy_url.clone(),
             };
-            let fail_reason: Option<String> = match fetch_via_tunnel(
+            let current_result = fetch_via_tunnel(
                 &spec,
                 &self.cfg.verify.speed_test_url,
                 conn_to,
                 speed_to,
                 max_read,
             )
-            .await
-            {
+            .await;
+
+            let (passed_current, current_mb_s, fail_reason) = match current_result {
                 Ok(sp) if sp.status == 200 && sp.bytes_read >= self.cfg.verify.min_speed_test_bytes => {
                     let mb_s = sp.steady_mb_per_sec();
-                    let _ = self.db.update_node_speed_test(node.id, mb_s);
-                    if mb_s * 1_000_000.0 < self.cfg.verify.min_speed_bytes_per_sec as f64 {
-                        let msg = format!(
-                            "speed={:.2}Mbps < min {:.2}Mbps",
-                            mb_s * 8.0,
-                            self.cfg.verify.min_speed_bytes_per_sec as f64 * 8.0 / 1_000_000.0
-                        );
+                    if mb_s * 1_000_000.0 >= min_bps {
+                        (true, Some(mb_s), None)
+                    } else {
+                        (
+                            false,
+                            Some(mb_s),
+                            Some(format!(
+                                "speed={:.2}Mbps < retention floor {:.2}Mbps",
+                                mb_s * 8.0,
+                                min_bps * 8.0 / 1_000_000.0
+                            )),
+                        )
+                    }
+                }
+                Ok(sp) => (
+                    false,
+                    None,
+                    Some(format!("speed test incomplete: HTTP {} bytes={}", sp.status, sp.bytes_read)),
+                ),
+                Err(e) => (false, None, Some(format!("speed test error: {e}"))),
+            };
+
+            if passed_current {
+                let mb_s = current_mb_s.unwrap_or(0.0);
+                let _ = self.db.record_node_speed_ok(node.id, mb_s);
+                tracing::info!(
+                    slot = ?node.slot_no,
+                    exit_ip = %node.exit_ip,
+                    route = ?node.data_route_name,
+                    steady_mbps = format!("{:.2}", mb_s * 8.0),
+                    "periodic 4MB speed test completed"
+                );
+            } else {
+                // Layer 1: Try alternate data-plane routes (direct <-> Hy2 relays) on the SAME exit IP first!
+                let http_port = node.edge_http_port.unwrap_or(node.proxy_port);
+                let cp = self
+                    .lane_control_proxies
+                    .get(&node.lane_id)
+                    .cloned()
+                    .flatten();
+                let alt_routes = build_data_routes(
+                    &node.proxy_host,
+                    http_port,
+                    node.edge_https_port,
+                    &node.auth_token,
+                    cp.as_ref(),
+                    &self.cfg.data_plane,
+                );
+                let fast_ct = Duration::from_secs(self.cfg.verify.connect_timeout_secs.min(12));
+                let fast_st = Duration::from_secs(self.cfg.verify.speed_test_timeout_secs.min(25));
+                let mut best_alt: Option<(f64, crate::pipeline::verifier::DataRouteCandidate)> = None;
+
+                for cand in alt_routes {
+                    let same_port = cand.spec.proxy_port == spec.proxy_port;
+                    let same_tls = cand.spec.use_tls == spec.use_tls;
+                    let same_proxy = cand.spec.data_proxy.as_ref().map(|s| s.expose())
+                        == spec.data_proxy.as_ref().map(|s| s.expose());
+                    if same_port && same_tls && same_proxy {
+                        continue;
+                    }
+                    if let Ok(sp) = fetch_via_tunnel(
+                        &cand.spec,
+                        &self.cfg.verify.speed_test_url,
+                        fast_ct,
+                        fast_st,
+                        max_read,
+                    )
+                    .await
+                    {
+                        if sp.status == 200 && sp.bytes_read >= self.cfg.verify.min_speed_test_bytes {
+                            let mb_s = sp.steady_mb_per_sec();
+                            if mb_s * 1_000_000.0 >= min_bps {
+                                let replace = match &best_alt {
+                                    None => true,
+                                    Some((cur, _)) => mb_s > *cur,
+                                };
+                                if replace {
+                                    best_alt = Some((mb_s, cand));
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if let Some((alt_mb_s, chosen)) = best_alt {
+                    let _ = self.db.update_node_data_route(
+                        node.id,
+                        chosen.spec.proxy_port,
+                        chosen.spec.use_tls,
+                        &chosen.name,
+                        chosen.spec.data_proxy.as_ref(),
+                    );
+                    let _ = self.db.record_node_speed_ok(node.id, alt_mb_s);
+                    tracing::info!(
+                        slot = ?node.slot_no,
+                        exit_ip = %node.exit_ip,
+                        old_route = ?node.data_route_name,
+                        new_route = %chosen.name,
+                        steady_mbps = format!("{:.2}", alt_mb_s * 8.0),
+                        "periodic speed test switched node to faster data route"
+                    );
+                } else {
+                    // Layer 2: All routes are slow -> increment strike counter; only replace after `max_strikes`!
+                    if let Some(mb_s) = current_mb_s {
+                        let _ = self.db.update_node_speed_test(node.id, mb_s);
+                    }
+                    let strikes = self.db.increment_node_slow_strikes(node.id).unwrap_or(max_strikes);
+                    let reason = fail_reason.unwrap_or_else(|| "slow speed across all routes".into());
+                    if strikes < max_strikes {
                         tracing::warn!(
                             slot = ?node.slot_no,
                             exit_ip = %node.exit_ip,
                             route = ?node.data_route_name,
-                            reason = %msg,
-                            "periodic 4MB speed test below threshold; marking suspected_down"
+                            strikes,
+                            max_strikes,
+                            reason = %reason,
+                            "periodic 4MB speed test slow on all routes; awaiting confirmation strike"
                         );
-                        Some(msg)
                     } else {
-                        tracing::info!(
+                        tracing::warn!(
                             slot = ?node.slot_no,
                             exit_ip = %node.exit_ip,
                             route = ?node.data_route_name,
-                            steady_mbps = format!("{:.2}", mb_s * 8.0),
-                            "periodic 4MB speed test completed"
+                            strikes,
+                            reason = %reason,
+                            "periodic 4MB speed test slow on all routes (confirmed); marking suspected_down (slow)"
                         );
-                        None
+                        let _ = self.db.mark_node_suspected_down_with_reason(node.id, "slow");
+                        if let Ok(Some((promoted, old))) =
+                            self.db.promote_standby_for_suspected(node.id)
+                        {
+                            let mut pmap = self.next_probe_at.lock().await;
+                            pmap.remove(&old.id);
+                            pmap.insert(promoted.id, self.next_jittered_probe_at(Utc::now(), false));
+                            drop(pmap);
+                            let mut smap = self.next_speed_test_at.lock().await;
+                            smap.remove(&old.id);
+                            smap.insert(promoted.id, self.next_jittered_speed_test_at(Utc::now(), true));
+                            drop(smap);
+                            if let Some(c) = self.clients.get(&old.lane_id) {
+                                let _ = c.remove_client(&old.proxy_client_id).await;
+                            }
+                            let _ = self.db.set_provider_cooldown(
+                                &old.provider_id,
+                                CooldownReason::TooSlow,
+                                self.cfg.cooldown_hours.too_slow_or_unstable,
+                            );
+                            tracing::info!(
+                                slot = ?promoted.slot_no,
+                                new_lane = %promoted.lane_id,
+                                new_ip = %promoted.exit_ip,
+                                old_lane = %old.lane_id,
+                                "warm standby immediately replaced slow suspected_down slot"
+                            );
+                        } else {
+                            trigger_standby_screen = true;
+                        }
                     }
-                }
-                Ok(sp) => {
-                    let msg = format!("speed test incomplete: HTTP {} bytes={}", sp.status, sp.bytes_read);
-                    tracing::warn!(
-                        slot = ?node.slot_no,
-                        exit_ip = %node.exit_ip,
-                        reason = %msg,
-                        "periodic 4MB speed test incomplete; marking suspected_down"
-                    );
-                    Some(msg)
-                }
-                Err(e) => {
-                    let msg = format!("speed test error: {e}");
-                    tracing::warn!(
-                        slot = ?node.slot_no,
-                        exit_ip = %node.exit_ip,
-                        reason = %msg,
-                        "periodic 4MB speed test failed; marking suspected_down"
-                    );
-                    Some(msg)
-                }
-            };
-
-            if fail_reason.is_some() {
-                let _ = self.db.mark_node_suspected_down(node.id);
-                if let Ok(Some((promoted, old))) =
-                    self.db.promote_standby_for_suspected(node.id)
-                {
-                    let mut pmap = self.next_probe_at.lock().await;
-                    pmap.remove(&old.id);
-                    pmap.insert(promoted.id, self.next_jittered_probe_at(Utc::now(), false));
-                    drop(pmap);
-                    let mut smap = self.next_speed_test_at.lock().await;
-                    smap.remove(&old.id);
-                    smap.insert(promoted.id, self.next_jittered_speed_test_at(Utc::now(), true));
-                    drop(smap);
-                    if let Some(c) = self.clients.get(&old.lane_id) {
-                        let _ = c.remove_client(&old.proxy_client_id).await;
-                    }
-                    let _ = self.db.set_provider_cooldown(
-                        &old.provider_id,
-                        CooldownReason::TooSlow,
-                        self.cfg.cooldown_hours.too_slow_or_unstable,
-                    );
-                    tracing::info!(
-                        slot = ?promoted.slot_no,
-                        new_lane = %promoted.lane_id,
-                        new_ip = %promoted.exit_ip,
-                        old_lane = %old.lane_id,
-                        "warm standby immediately replaced slow/failed suspected_down slot"
-                    );
-                } else {
-                    trigger_standby_screen = true;
                 }
             }
 

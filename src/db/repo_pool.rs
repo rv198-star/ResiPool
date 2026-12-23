@@ -19,6 +19,8 @@ fn map_pool_node(row: &Row<'_>) -> rusqlite::Result<PoolNodeRecord> {
     let data_route_name: Option<String> = row.get(34)?;
     let data_proxy_raw: Option<String> = row.get(35)?;
     let last_speed_test_at: Option<String> = row.get(36)?;
+    let suspected_reason: Option<String> = row.get(37)?;
+    let slow_speed_strikes: u32 = row.get::<_, i64>(38).unwrap_or(0).max(0) as u32;
     Ok(PoolNodeRecord {
         id: row.get(0)?,
         slot_no: slot_raw.map(|s| s as usize),
@@ -55,6 +57,8 @@ fn map_pool_node(row: &Row<'_>) -> rusqlite::Result<PoolNodeRecord> {
         last_probed_at: row.get(27)?,
         last_speed_test_at,
         suspected_since: row.get(28)?,
+        suspected_reason,
+        slow_speed_strikes,
         retired_at: row.get(29)?,
         retire_reason: row.get(30)?,
     })
@@ -67,7 +71,7 @@ const SELECT_POOL_NODE_COLS: &str = "
     steady_mb_s, post_verdict, post_resi_prob, state, admitted_at, last_probed_at,
     suspected_since, retired_at, retire_reason,
     edge_use_tls, edge_http_port, edge_https_port, data_route_name, data_proxy_url,
-    last_speed_test_at
+    last_speed_test_at, suspected_reason, slow_speed_strikes
 ";
 
 #[derive(Debug, Clone)]
@@ -554,8 +558,19 @@ impl Database {
         if let Some((ip, country, region, city, isp, org, asn)) = new_exit {
             conn.execute(
                 "UPDATE pool_nodes
-                 SET state = CASE WHEN state = 'standby' THEN 'standby' ELSE 'ready' END,
-                     suspected_since = NULL,
+                 SET state = CASE
+                        WHEN state = 'standby' THEN 'standby'
+                        WHEN state = 'suspected_down' AND suspected_reason = 'slow' THEN 'suspected_down'
+                        ELSE 'ready'
+                     END,
+                     suspected_since = CASE
+                        WHEN state = 'suspected_down' AND suspected_reason = 'slow' THEN suspected_since
+                        ELSE NULL
+                     END,
+                     suspected_reason = CASE
+                        WHEN state = 'suspected_down' AND suspected_reason = 'slow' THEN suspected_reason
+                        ELSE NULL
+                     END,
                      latency_ms = ?2,
                      last_probed_at = ?3,
                      exit_ip = ?4,
@@ -571,8 +586,19 @@ impl Database {
         } else {
             conn.execute(
                 "UPDATE pool_nodes
-                 SET state = CASE WHEN state = 'standby' THEN 'standby' ELSE 'ready' END,
-                     suspected_since = NULL,
+                 SET state = CASE
+                        WHEN state = 'standby' THEN 'standby'
+                        WHEN state = 'suspected_down' AND suspected_reason = 'slow' THEN 'suspected_down'
+                        ELSE 'ready'
+                     END,
+                     suspected_since = CASE
+                        WHEN state = 'suspected_down' AND suspected_reason = 'slow' THEN suspected_since
+                        ELSE NULL
+                     END,
+                     suspected_reason = CASE
+                        WHEN state = 'suspected_down' AND suspected_reason = 'slow' THEN suspected_reason
+                        ELSE NULL
+                     END,
                      latency_ms = ?2,
                      last_probed_at = ?3
                  WHERE id = ?1",
@@ -595,6 +621,73 @@ impl Database {
                  last_speed_test_at = ?3
              WHERE id = ?1",
             params![node_id, steady_mb_s, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn record_node_speed_ok(
+        &self,
+        node_id: i64,
+        steady_mb_s: f64,
+    ) -> Result<(), ResiPoolError> {
+        let conn = self.lock()?;
+        let now = now_rfc3339();
+        conn.execute(
+            "UPDATE pool_nodes
+             SET steady_mb_s = ?2,
+                 last_speed_test_at = ?3,
+                 slow_speed_strikes = 0,
+                 state = CASE
+                    WHEN state = 'suspected_down' AND suspected_reason = 'slow' THEN 'ready'
+                    ELSE state
+                 END,
+                 suspected_since = CASE
+                    WHEN state = 'suspected_down' AND suspected_reason = 'slow' THEN NULL
+                    ELSE suspected_since
+                 END,
+                 suspected_reason = CASE
+                    WHEN state = 'suspected_down' AND suspected_reason = 'slow' THEN NULL
+                    ELSE suspected_reason
+                 END
+             WHERE id = ?1",
+            params![node_id, steady_mb_s, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn increment_node_slow_strikes(&self, node_id: i64) -> Result<u32, ResiPoolError> {
+        let conn = self.lock()?;
+        let now = now_rfc3339();
+        conn.execute(
+            "UPDATE pool_nodes
+             SET slow_speed_strikes = slow_speed_strikes + 1,
+                 last_speed_test_at = ?2
+             WHERE id = ?1",
+            params![node_id, now],
+        )?;
+        let strikes: i64 = conn.query_row(
+            "SELECT slow_speed_strikes FROM pool_nodes WHERE id = ?1",
+            params![node_id],
+            |r| r.get(0),
+        )?;
+        Ok(strikes.max(0) as u32)
+    }
+
+    pub fn mark_node_suspected_down_with_reason(
+        &self,
+        node_id: i64,
+        reason: &str,
+    ) -> Result<(), ResiPoolError> {
+        let conn = self.lock()?;
+        let now = now_rfc3339();
+        conn.execute(
+            "UPDATE pool_nodes
+             SET state = 'suspected_down',
+                 suspected_since = COALESCE(suspected_since, ?2),
+                 suspected_reason = ?3,
+                 last_probed_at = ?2
+             WHERE id = ?1 AND state IN ('ready', 'suspected_down')",
+            params![node_id, now, reason],
         )?;
         Ok(())
     }
@@ -640,17 +733,7 @@ impl Database {
     }
 
     pub fn mark_node_suspected_down(&self, node_id: i64) -> Result<(), ResiPoolError> {
-        let conn = self.lock()?;
-        let now = now_rfc3339();
-        conn.execute(
-            "UPDATE pool_nodes
-             SET state = 'suspected_down',
-                 suspected_since = COALESCE(suspected_since, ?2),
-                 last_probed_at = ?2
-             WHERE id = ?1 AND state IN ('ready', 'suspected_down')",
-            params![node_id, now],
-        )?;
-        Ok(())
+        self.mark_node_suspected_down_with_reason(node_id, "offline")
     }
 
     pub fn deactivate_pool_node(

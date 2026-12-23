@@ -31,6 +31,8 @@ pub struct SlotEntry {
     pub admitted_at: String,
     pub last_probed_at: Option<String>,
     pub last_speed_test_at: Option<String>,
+    pub suspected_reason: Option<String>,
+    pub slow_speed_strikes: u32,
 }
 
 impl SlotEntry {
@@ -72,6 +74,8 @@ impl SlotEntry {
             admitted_at: node.admitted_at.clone(),
             last_probed_at: node.last_probed_at.clone(),
             last_speed_test_at: node.last_speed_test_at.clone(),
+            suspected_reason: node.suspected_reason.clone(),
+            slow_speed_strikes: node.slow_speed_strikes,
         }
     }
 }

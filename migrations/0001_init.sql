@@ -114,6 +114,8 @@ CREATE TABLE IF NOT EXISTS pool_nodes (
     last_probed_at TEXT,
     last_speed_test_at TEXT,
     suspected_since TEXT,
+    suspected_reason TEXT,
+    slow_speed_strikes INTEGER NOT NULL DEFAULT 0,
     retired_at TEXT,
     retire_reason TEXT
 );

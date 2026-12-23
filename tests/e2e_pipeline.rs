@@ -1642,8 +1642,10 @@ async fn test_n_plus_2_standby_replace_keepalive_only_and_slow_speed_test_trigge
     let tested = coord.run_speed_test_cycle(Some(1)).await.unwrap();
     assert_eq!(tested, 1);
 
-    // 6) Simulate slow/incomplete speed test (< min_speed_test_bytes) on primary slot 1:
-    //    MUST mark suspected_down and IMMEDIATELY promote warm standby (lane-3) into slot 1!
+    // 6) Simulate slow/incomplete speed test (< retention floor) on primary slot 1:
+    //    - 1st strike: MUST stay `ready` with slow_speed_strikes=1 (debounce!)
+    //    - 2nd strike: MUST mark suspected_down(reason=slow), NOT be washed back by ipify keepalive,
+    //      and IMMEDIATELY promote warm standby (lane-3) into slot 1!
     let mut bad_behaviors = HashMap::new();
     bad_behaviors.insert("tok_st1".to_string(), ("73.10.20.99".to_string(), 100_000usize)); // < 2MB min!
     let slow_edge = start_mock_urnetwork_edge(
@@ -1655,8 +1657,55 @@ async fn test_n_plus_2_standby_replace_keepalive_only_and_slow_speed_test_trigge
     )
     .await;
     let cur = db.get_active_node_by_slot(1).unwrap().unwrap();
-    db.update_node_data_route(cur.id, slow_edge, false, "direct", None).unwrap();
+    // Simulate all routes to this residential node being slow by pointing both proxy_port and edge_http_port at slow_edge.
+    let slow_node = NewPoolNode {
+        lane_id: cur.lane_id.clone(),
+        provider_id: cur.provider_id.clone(),
+        origin_attempt_id: None,
+        proxy_client_id: cur.proxy_client_id.clone(),
+        delivery_kind: "http_proxy".into(),
+        proxy_host: "127.0.0.1".into(),
+        proxy_port: slow_edge,
+        edge_use_tls: false,
+        edge_http_port: Some(slow_edge),
+        edge_https_port: None,
+        data_route_name: Some("direct".into()),
+        data_proxy_url: None,
+        auth_token: cur.auth_token.clone(),
+        exit_ip: cur.exit_ip.clone(),
+        exit_country: cur.exit_country.clone(),
+        exit_region: cur.exit_region.clone(),
+        exit_city: cur.exit_city.clone(),
+        exit_isp: cur.exit_isp.clone(),
+        exit_org: cur.exit_org.clone(),
+        exit_as: cur.exit_as.clone(),
+        exit_proxy: false,
+        exit_hosting: false,
+        latency_ms: Some(100),
+        google_204_ms: None,
+        x_200_ms: None,
+        steady_mb_s: Some(2.0),
+        post_verdict: Some("keep".into()),
+        post_resi_prob: None,
+        state: "ready".into(),
+    };
+    db.deactivate_pool_node(cur.id, "retired", "test_swap").unwrap();
+    let cur = db.admit_pool_node_atomic(&slow_node, 1, 1).unwrap().unwrap();
 
+    // 1st strike: still ready, strikes == 1
+    coord.run_speed_test_cycle(Some(1)).await.unwrap();
+    let after_1 = db.get_active_node_by_slot(1).unwrap().unwrap();
+    assert_eq!(after_1.state, "ready", "1st slow strike must debounce before replacing");
+    assert_eq!(after_1.slow_speed_strikes, 1);
+
+    // Verify keepalive update_node_probe_ok does NOT clear a `slow` suspected_down node
+    db.mark_node_suspected_down_with_reason(cur.id, "slow").unwrap();
+    db.update_node_probe_ok(cur.id, 120, None).unwrap();
+    let still_slow = db.get_active_node_by_slot(1).unwrap().unwrap();
+    assert_eq!(still_slow.state, "suspected_down");
+    assert_eq!(still_slow.suspected_reason.as_deref(), Some("slow"));
+
+    // 2nd strike: confirmed slow -> warm standby (lane-3) immediately replaces slot 1!
     coord.run_speed_test_cycle(Some(1)).await.unwrap();
     let after = db.get_active_node_by_slot(1).unwrap().unwrap();
     assert_eq!(after.lane_id, "lane-3", "warm standby must immediately replace slow primary slot");

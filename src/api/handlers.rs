@@ -62,6 +62,8 @@ pub struct ProxySlotDto {
     pub admitted_at: Option<String>,
     pub last_probed_at: Option<String>,
     pub last_speed_test_at: Option<String>,
+    pub suspected_reason: Option<String>,
+    pub slow_speed_strikes: Option<u32>,
 }
 
 #[derive(Debug, Serialize)]
@@ -137,6 +139,8 @@ fn build_slot_dto(
             admitted_at: Some(e.admitted_at.clone()),
             last_probed_at: e.last_probed_at.clone(),
             last_speed_test_at: e.last_speed_test_at.clone(),
+            suspected_reason: e.suspected_reason.clone(),
+            slow_speed_strikes: Some(e.slow_speed_strikes),
         }
     } else {
         ProxySlotDto {
@@ -159,6 +163,8 @@ fn build_slot_dto(
             admitted_at: None,
             last_probed_at: None,
             last_speed_test_at: None,
+            suspected_reason: None,
+            slow_speed_strikes: None,
         }
     }
 }

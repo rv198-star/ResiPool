@@ -41,6 +41,8 @@ interval_secs = 300
 jitter_secs = 45
 speed_test_interval_mins = 60
 speed_test_jitter_mins = 5
+speed_test_min_bytes_per_sec = 375000
+speed_test_fail_strikes = 2
 retry_delay_minutes = 5
 observe_recheck_minutes = 30
 
@@ -65,7 +67,7 @@ x_url = "https://x.com/"
 speed_test_url = "https://speed.cloudflare.com/__down?bytes=4000000"
 speed_test_timeout_secs = 45
 min_speed_test_bytes = 2000000
-min_speed_bytes_per_sec = 1000000
+min_speed_bytes_per_sec = 750000
 require_google_204 = true
 require_x_200 = true
 

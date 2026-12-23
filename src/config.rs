@@ -170,6 +170,10 @@ pub struct ProbeConfig {
     /// Retry delay for `suspected_down` confirmation when no standby replaces it (default 5m).
     pub retry_delay_minutes: u64,
     pub observe_recheck_minutes: u64,
+    /// Retention minimum steady speed in bytes/sec for periodic 4MB speed tests (default 375_000 = 3 Mbps).
+    pub speed_test_min_bytes_per_sec: u64,
+    /// Consecutive slow speed-test failures (after trying alternate routes) before marking `suspected_down (slow)`.
+    pub speed_test_fail_strikes: u32,
 }
 
 impl Default for ProbeConfig {
@@ -183,6 +187,8 @@ impl Default for ProbeConfig {
             jitter_minutes: 20,
             retry_delay_minutes: 5,
             observe_recheck_minutes: 30,
+            speed_test_min_bytes_per_sec: 375_000, // 3 Mbps retention floor
+            speed_test_fail_strikes: 2,
         }
     }
 }
@@ -238,7 +244,7 @@ impl Default for VerifyConfig {
             speed_test_url: "https://speed.cloudflare.com/__down?bytes=4000000".to_string(),
             speed_test_timeout_secs: 45,
             min_speed_test_bytes: 2_000_000,
-            min_speed_bytes_per_sec: 1_000_000, // 8 Mbps = 1 MB/s
+            min_speed_bytes_per_sec: 750_000, // 6 Mbps admission floor
             require_google_204: true,
             require_x_200: true,
         }
@@ -921,7 +927,7 @@ mod tests {
         let cfg: Config = toml::from_str(raw).unwrap();
         cfg.validate().unwrap();
         assert_eq!(cfg.general.target_watermark, 3);
-        assert_eq!(cfg.verify.min_speed_bytes_per_sec, 1_000_000);
+        assert_eq!(cfg.verify.min_speed_bytes_per_sec, 750_000);
         assert_eq!(cfg.proxy.port_base, 18001);
         assert_eq!(cfg.api.port, 18080);
     }
