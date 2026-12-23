@@ -210,43 +210,51 @@ impl Coordinator {
             return Ok(0);
         }
 
-        let first_client = match self.clients.get(&selected_lanes[0]) {
-            Some(c) => c,
-            None => return Ok(0),
-        };
-
         let db_rules = self.db.list_rules(true).unwrap_or_default();
         let rules = Arc::new(RuleSet::from_db_entries(&db_rules));
 
-        // 1) Candidate generation (small-town + national dual pool)
-        let raw_candidates = match generate_candidates(
-            first_client,
-            &self.cfg.candidates,
-            &rules,
-            &self.db,
-        )
-        .await
-        {
-            Ok(c) => c,
-            Err(UrNetworkError::AuthFailed { status, message }) => {
-                let lid = &selected_lanes[0];
-                let _ = self.db.set_lane_state(lid, "disabled", Some(&message));
-                self.notify_auth_failed(lid, status).await;
-                return Ok(0);
+        // 1) Candidate generation (small-town + national dual pool) with automatic fallback
+        //    across healthy idle lanes when a lane's control_proxy hits a transient transport error.
+        let mut raw_candidates = Vec::new();
+        let mut healthy_lanes = Vec::with_capacity(selected_lanes.len());
+        let mut generated = false;
+        for lid in &selected_lanes {
+            let Some(client) = self.clients.get(lid) else {
+                continue;
+            };
+            if generated {
+                healthy_lanes.push(lid.clone());
+                continue;
             }
-            Err(UrNetworkError::RateLimited { message }) => {
-                let lid = &selected_lanes[0];
-                let until =
-                    Utc::now() + ChronoDuration::minutes(self.cfg.quota.rate_limit_backoff_minutes as i64);
-                let _ = self.db.set_lane_backoff(lid, until, 1, &message);
-                self.notify_rate_limited(lid, &message).await;
-                return Ok(0);
+            match generate_candidates(client, &self.cfg.candidates, &rules, &self.db).await {
+                Ok(c) => {
+                    raw_candidates = c;
+                    generated = true;
+                    healthy_lanes.push(lid.clone());
+                }
+                Err(UrNetworkError::AuthFailed { status, message }) => {
+                    let _ = self.db.set_lane_state(lid, "disabled", Some(&message));
+                    self.notify_auth_failed(lid, status).await;
+                }
+                Err(UrNetworkError::RateLimited { message }) => {
+                    let until = Utc::now()
+                        + ChronoDuration::minutes(self.cfg.quota.rate_limit_backoff_minutes as i64);
+                    let _ = self.db.set_lane_backoff(lid, until, 1, &message);
+                    self.notify_rate_limited(lid, &message).await;
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        lane_id = %lid,
+                        error = %e,
+                        "candidate generation failed on lane; trying next idle lane"
+                    );
+                }
             }
-            Err(e) => {
-                tracing::warn!(error = %e, "candidate generation failed");
-                return Ok(0);
-            }
-        };
+        }
+        let selected_lanes = healthy_lanes;
+        if !generated || selected_lanes.is_empty() {
+            return Ok(0);
+        }
 
         if raw_candidates.is_empty() {
             tracing::info!("candidate pool empty after cooldown/DC filtering");

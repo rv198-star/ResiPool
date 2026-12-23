@@ -19,11 +19,14 @@ pub async fn generate_candidates(
     let mut seen_providers: HashSet<String> = excluded.clone();
     let mut seen_city_locs: HashSet<String> = HashSet::new();
     let mut small_cities = Vec::new();
+    let mut any_query_ok = false;
+    let mut last_err: Option<UrNetworkError> = None;
 
     // 1) Small-town targeted pool by state queries (provider_count <= threshold)
     for state in &cfg.states {
         match client.find_provider_locations(state).await {
             Ok(resp) => {
+                any_query_ok = true;
                 for loc in resp.locations {
                     let is_us = loc
                         .country_code
@@ -50,6 +53,7 @@ pub async fn generate_candidates(
             }
             Err(e) => {
                 tracing::debug!(state = %state, error = %e, "small-city state query skipped");
+                last_err = Some(e);
             }
         }
     }
@@ -119,89 +123,112 @@ pub async fn generate_candidates(
     }
 
     // 2) National US fallback pool (excluding known DC cities and active cooldowns)
-    if let Ok(us_locs) = client.find_provider_locations("United States").await {
-        if let Some(us_country_id) = us_locs.locations.into_iter().find_map(|l| {
-            let is_us = l
-                .country_code
-                .as_deref()
-                .map(|c| c.eq_ignore_ascii_case("us"))
-                .unwrap_or(false);
-            if is_us {
-                l.country_location_id.or(Some(l.location_id))
-            } else {
-                None
-            }
-        }) {
-            let exclude_vec: Vec<String> = excluded.iter().take(500).cloned().collect();
-            for _ in 0..cfg.national_fetch_rounds {
-                let req = FindProviders2Request {
-                    specs: vec![ProviderSpec {
-                        location_id: us_country_id.clone(),
-                    }],
-                    count: cfg.national_fetch_count,
-                    strict: None,
-                    exclude_client_ids: if exclude_vec.is_empty() {
-                        None
-                    } else {
-                        Some(exclude_vec.clone())
-                    },
-                };
-                match client.find_providers2(&req).await {
-                    Ok(resp) => {
-                        let mut cands: Vec<_> = resp
-                            .providers
-                            .into_iter()
-                            .filter(|p| {
-                                !seen_providers.contains(&p.client_id)
-                                    && !rules.is_dc_city(
-                                        p.location.as_ref().and_then(|l| l.city.as_deref()),
-                                    )
-                            })
-                            .collect();
-                        cands.sort_by(|a, b| {
-                            let sa = bandwidth_sweetspot_score(a.estimated_bytes_per_second, cfg);
-                            let sb = bandwidth_sweetspot_score(b.estimated_bytes_per_second, cfg);
-                            sb.partial_cmp(&sa).unwrap_or(std::cmp::Ordering::Equal)
-                        });
-                        for p in cands {
-                            if !seen_providers.insert(p.client_id.clone()) {
-                                continue;
+    match client.find_provider_locations("United States").await {
+        Ok(us_locs) => {
+            any_query_ok = true;
+            if let Some(us_country_id) = us_locs.locations.into_iter().find_map(|l| {
+                let is_us = l
+                    .country_code
+                    .as_deref()
+                    .map(|c| c.eq_ignore_ascii_case("us"))
+                    .unwrap_or(false);
+                if is_us {
+                    l.country_location_id.or(Some(l.location_id))
+                } else {
+                    None
+                }
+            }) {
+                let exclude_vec: Vec<String> = excluded.iter().take(500).cloned().collect();
+                for _ in 0..cfg.national_fetch_rounds {
+                    let req = FindProviders2Request {
+                        specs: vec![ProviderSpec {
+                            location_id: us_country_id.clone(),
+                        }],
+                        count: cfg.national_fetch_count,
+                        strict: None,
+                        exclude_client_ids: if exclude_vec.is_empty() {
+                            None
+                        } else {
+                            Some(exclude_vec.clone())
+                        },
+                    };
+                    match client.find_providers2(&req).await {
+                        Ok(resp) => {
+                            let mut cands: Vec<_> = resp
+                                .providers
+                                .into_iter()
+                                .filter(|p| {
+                                    !seen_providers.contains(&p.client_id)
+                                        && !rules.is_dc_city(
+                                            p.location.as_ref().and_then(|l| l.city.as_deref()),
+                                        )
+                                })
+                                .collect();
+                            cands.sort_by(|a, b| {
+                                let sa =
+                                    bandwidth_sweetspot_score(a.estimated_bytes_per_second, cfg);
+                                let sb =
+                                    bandwidth_sweetspot_score(b.estimated_bytes_per_second, cfg);
+                                sb.partial_cmp(&sa).unwrap_or(std::cmp::Ordering::Equal)
+                            });
+                            for p in cands {
+                                if !seen_providers.insert(p.client_id.clone()) {
+                                    continue;
+                                }
+                                let city_name = p.location.as_ref().and_then(|l| l.city.clone());
+                                let region_name =
+                                    p.location.as_ref().and_then(|l| l.region.clone());
+                                let source = format!(
+                                    "national:{}",
+                                    city_name.as_deref().unwrap_or("Unknown")
+                                );
+                                let feat = CandidateFeature {
+                                    provider_id: p.client_id,
+                                    source_pool: source,
+                                    annotated_city: city_name,
+                                    annotated_region: region_name,
+                                    country_code: p
+                                        .location
+                                        .as_ref()
+                                        .and_then(|l| l.country_code.clone())
+                                        .or_else(|| Some("US".to_string())),
+                                    provider_count: None,
+                                    estimated_bps: p.estimated_bytes_per_second,
+                                    tier: p.tier,
+                                };
+                                let _ = db.upsert_provider(&to_upsert(&feat));
+                                pool.push(feat);
                             }
-                            let city_name = p.location.as_ref().and_then(|l| l.city.clone());
-                            let region_name = p.location.as_ref().and_then(|l| l.region.clone());
-                            let source = format!(
-                                "national:{}",
-                                city_name.as_deref().unwrap_or("Unknown")
-                            );
-                            let feat = CandidateFeature {
-                                provider_id: p.client_id,
-                                source_pool: source,
-                                annotated_city: city_name,
-                                annotated_region: region_name,
-                                country_code: p
-                                    .location
-                                    .as_ref()
-                                    .and_then(|l| l.country_code.clone())
-                                    .or_else(|| Some("US".to_string())),
-                                provider_count: None,
-                                estimated_bps: p.estimated_bytes_per_second,
-                                tier: p.tier,
-                            };
-                            let _ = db.upsert_provider(&to_upsert(&feat));
-                            pool.push(feat);
                         }
-                    }
-                    Err(UrNetworkError::AuthFailed { status, message }) => {
-                        return Err(UrNetworkError::AuthFailed { status, message });
-                    }
-                    Err(UrNetworkError::RateLimited { message }) => {
-                        return Err(UrNetworkError::RateLimited { message });
-                    }
-                    Err(e) => {
-                        tracing::debug!(error = %e, "national pool round failed");
+                        Err(UrNetworkError::AuthFailed { status, message }) => {
+                            return Err(UrNetworkError::AuthFailed { status, message });
+                        }
+                        Err(UrNetworkError::RateLimited { message }) => {
+                            return Err(UrNetworkError::RateLimited { message });
+                        }
+                        Err(e) => {
+                            tracing::debug!(error = %e, "national pool round failed");
+                            last_err = Some(e);
+                        }
                     }
                 }
             }
+        }
+        Err(UrNetworkError::AuthFailed { status, message }) => {
+            return Err(UrNetworkError::AuthFailed { status, message });
+        }
+        Err(UrNetworkError::RateLimited { message }) => {
+            return Err(UrNetworkError::RateLimited { message });
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "national US location query failed");
+            last_err = Some(e);
+        }
+    }
+
+    if pool.is_empty() && !any_query_ok {
+        if let Some(err) = last_err {
+            return Err(err);
         }
     }
 
