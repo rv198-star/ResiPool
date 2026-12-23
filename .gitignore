@@ -15,7 +15,7 @@ config/config.toml
 *.db
 *.db-wal
 *.db-shm
-delivery/
+/delivery/
 data/
 logs/
 
