@@ -1637,7 +1637,7 @@ async fn test_n_plus_2_standby_replace_keepalive_only_and_slow_speed_test_trigge
     let idle = db.pick_idle_lanes_for_screening(20, 5).unwrap();
     assert_eq!(idle, vec!["lane-1"]);
 
-    // 5) Periodic speed test MUST skip standby nodes!
+    // 5) Periodic speed test for forced slot 1 runs only on slot 1 (not standby).
     coord.sync_slot_table_and_delivery();
     let tested = coord.run_speed_test_cycle(Some(1)).await.unwrap();
     assert_eq!(tested, 1);

@@ -469,7 +469,7 @@ impl Database {
         let sql_st = format!(
             "SELECT {SELECT_POOL_NODE_COLS} FROM pool_nodes
              WHERE state = 'standby' AND suspected_since IS NULL
-             ORDER BY id ASC LIMIT 1"
+             ORDER BY slow_speed_strikes ASC, COALESCE(steady_mb_s, 0.0) DESC, id ASC LIMIT 1"
         );
         let Some(st): Option<PoolNodeRecord> =
             tx.query_row(&sql_st, [], map_pool_node).optional()?

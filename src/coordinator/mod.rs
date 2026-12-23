@@ -42,7 +42,7 @@ pub struct Coordinator {
     screening_lock: Arc<Mutex<()>>,
     /// Per-node randomized next keepalive due time (avoids thundering herd).
     next_probe_at: Arc<Mutex<HashMap<i64, DateTime<Utc>>>>,
-    /// Per-node randomized next 4MB speed-test due time (active `ready` slots only; never `standby`).
+    /// Per-node randomized next 4MB speed-test due time (active `ready`, `standby`, and `suspected_down (slow)` slots).
     next_speed_test_at: Arc<Mutex<HashMap<i64, DateTime<Utc>>>>,
 }
 
@@ -718,7 +718,7 @@ impl Coordinator {
                                 let mut pmap = self.next_probe_at.lock().await;
                                 pmap.insert(admitted.id, self.next_jittered_probe_at(now, false));
                             }
-                            if admitted.state == "ready" {
+                            if matches!(admitted.state.as_str(), "ready" | "standby") {
                                 let mut smap = self.next_speed_test_at.lock().await;
                                 smap.insert(
                                     admitted.id,
@@ -1086,15 +1086,16 @@ impl Coordinator {
     }
 
     /// Periodic 4MB speed test with per-node randomized jitter (`60m ± 5m`).
-    /// Runs on active `ready` primary slots and `suspected_down (reason=slow)` slots — explicitly
-    /// skips `standby`, `observe`, and `suspected_down (reason=offline)`.
+    /// Runs on active `ready` primary slots, `standby` warm-backup slots, and `suspected_down (reason=slow)`
+    /// slots — explicitly skips `observe` and `suspected_down (reason=offline)`.
     ///
     /// Retention policy (route-first, 2-strike debounce):
     /// 1. If current route measures >= `speed_test_min_bytes_per_sec` (default 3 Mbps): reset strikes, recover if `slow`.
     /// 2. Else try all alternate data-plane routes (`direct` HTTPS + relays) on the SAME exit IP;
     ///    if any alternate route hits >= 3 Mbps, switch route in place (0 quota burned) and reset strikes.
-    /// 3. Only if all routes are slow, increment `slow_speed_strikes`; once `>= speed_test_fail_strikes` (default 2),
-    ///    mark `suspected_down (reason=slow)` and immediately promote warm standby or kick off N+2 screening.
+    /// 3. Only if all routes are slow, increment `slow_speed_strikes`; once `>= speed_test_fail_strikes` (default 2):
+    ///    - For `standby`: retire the slow standby node cleanly so it can never replace a primary slot.
+    ///    - For primary: mark `suspected_down (reason=slow)` and immediately promote the healthiest warm standby or kick off N+2 screening.
     pub async fn run_speed_test_cycle(&self, forced_slot: Option<usize>) -> Result<usize, ResiPoolError> {
         if self.cfg.probe.speed_test_interval_mins == 0 && forced_slot.is_none() {
             return Ok(0);
@@ -1110,11 +1111,14 @@ impl Coordinator {
         let mut trigger_standby_screen = false;
 
         for node in nodes {
-            // Warm standby slots ONLY run lightweight keepalive — NEVER periodic 4MB speed tests!
+            // Test active primary slots (`ready` / `suspected_down (slow)`) AND warm `standby` nodes
+            // so a degraded standby is never promoted onto a live slot.
+            let is_standby = node.state == "standby";
             let eligible_state = node.state == "ready"
+                || is_standby
                 || (node.state == "suspected_down"
                     && node.suspected_reason.as_deref() == Some("slow"));
-            if !eligible_state || node.slot_no.is_none() {
+            if !eligible_state || (!is_standby && node.slot_no.is_none()) {
                 continue;
             }
             if let Some(target_slot) = forced_slot {
@@ -1274,6 +1278,29 @@ impl Coordinator {
                             reason = %reason,
                             "periodic 4MB speed test slow on all routes; awaiting confirmation strike"
                         );
+                    } else if is_standby {
+                        tracing::warn!(
+                            lane_id = %node.lane_id,
+                            exit_ip = %node.exit_ip,
+                            route = ?node.data_route_name,
+                            strikes,
+                            reason = %reason,
+                            "standby 4MB speed test slow on all routes (confirmed); retiring slow standby node"
+                        );
+                        if let Some(c) = self.clients.get(&node.lane_id) {
+                            let _ = c.remove_client(&node.proxy_client_id).await;
+                        }
+                        let _ = self
+                            .db
+                            .deactivate_pool_node(node.id, "dead", "standby_speed_test_failed");
+                        let _ = self.db.set_provider_cooldown(
+                            &node.provider_id,
+                            CooldownReason::TooSlow,
+                            self.cfg.cooldown_hours.too_slow_or_unstable,
+                        );
+                        self.next_probe_at.lock().await.remove(&node.id);
+                        self.next_speed_test_at.lock().await.remove(&node.id);
+                        continue;
                     } else {
                         tracing::warn!(
                             slot = ?node.slot_no,
