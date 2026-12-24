@@ -27,21 +27,9 @@ DECISION_API_KEY=sk-replace-me
 DECISION_API_MODEL=your-decision-model
 ```
 
-### 可选：独立账号注册脚本（无外部 CLI 依赖）
+### 可选：独立账号注册脚本
 
-[scripts/provision_urnetwork_account.py](scripts/provision_urnetwork_account.py) 为纯 Python 标准库实现，支持多种可配置的匿名邮箱系统：
-- `mailtm`（默认）：直接调用 Mail.tm / Mail.gw 兼容 HTTP API（支持 `--mail-api-base` 指向自建实例）；
-- `http_api`：通过 `--mail-config`（参考 [config/mail.example.json](config/mail.example.json)）接入任意自定义 REST 匿名邮箱系统；
-- `imap`：通过标准 IMAP 收件箱或 catch-all 域名收验证码；
-- `manual`：手动提供邮箱并交互式输入验证码。
-
-```bash
-# 示例 1：Mail.tm 兼容 API（默认直连，可用 --proxy 指定注册出口代理）
-python3 scripts/provision_urnetwork_account.py --lane-id lane-1 --mail-provider mailtm
-
-# 示例 2：自定义 REST 匿名邮箱系统
-python3 scripts/provision_urnetwork_account.py --lane-id lane-2 --mail-provider http_api --mail-config config/mail.example.json
-```
+ResiPool 本体运行完全不依赖任何邮件服务或外部 CLI；仓库另附独立辅助脚本 [scripts/provision_urnetwork_account.py](scripts/provision_urnetwork_account.py)（基于 `tempmail` CLI），仅供按需批量生成 URnetwork `lane-*.json` 凭据文件时单独调用。
 
 ## REST API 速查
 
