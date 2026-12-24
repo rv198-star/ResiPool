@@ -607,21 +607,6 @@ impl Config {
                 _ => {}
             }
         }
-        if let Ok(v) = std::env::var("RESIPOOL_SCORER_BASE_URL") {
-            if !v.trim().is_empty() {
-                self.scorer.base_url = Some(v.trim().to_string());
-            }
-        }
-        if let Ok(v) = std::env::var("RESIPOOL_SCORER_MODEL") {
-            if !v.trim().is_empty() {
-                self.scorer.model = Some(v.trim().to_string());
-            }
-        }
-        if let Ok(v) = std::env::var("RESIPOOL_DEFAULT_CONTROL_PROXY") {
-            if !v.trim().is_empty() {
-                self.general.default_control_proxy = Some(v.trim().to_string());
-            }
-        }
         if let Ok(v) = std::env::var("RESIPOOL_IP_NET_COFFEE_ENABLED") {
             if let Some(b) = parse_env_bool(&v) {
                 self.verify.ip_net_coffee_enabled = b;
@@ -799,12 +784,13 @@ impl Config {
     }
 
     pub fn resolved_default_control_proxy(&self) -> Option<SecretString> {
-        self.general
-            .default_control_proxy_env
-            .as_deref()
-            .and_then(|env| std::env::var(env).ok())
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
+        non_empty_env("RESIPOOL_DEFAULT_CONTROL_PROXY")
+            .or_else(|| {
+                self.general
+                    .default_control_proxy_env
+                    .as_deref()
+                    .and_then(non_empty_env)
+            })
             .or_else(|| {
                 self.general
                     .default_control_proxy
@@ -838,10 +824,8 @@ impl Config {
     }
 
     pub fn resolved_scorer_base_url(&self) -> Option<String> {
-        std::env::var(&self.scorer.base_url_env)
-            .ok()
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty())
+        non_empty_env("RESIPOOL_SCORER_BASE_URL")
+            .or_else(|| non_empty_env(&self.scorer.base_url_env))
             .or_else(|| {
                 self.scorer
                     .base_url
@@ -861,10 +845,8 @@ impl Config {
 
     pub fn resolved_scorer_models(&self) -> Vec<String> {
         let mut out = Vec::new();
-        let primary = std::env::var(&self.scorer.model_env)
-            .ok()
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty())
+        let primary = non_empty_env("RESIPOOL_SCORER_MODEL")
+            .or_else(|| non_empty_env(&self.scorer.model_env))
             .or_else(|| {
                 self.scorer
                     .model
@@ -885,10 +867,24 @@ impl Config {
     }
 
     pub fn resolved_scorer_api_key(&self) -> Option<SecretString> {
-        std::env::var(&self.scorer.api_key_env)
-            .ok()
-            .filter(|v| !v.trim().is_empty())
+        non_empty_env("RESIPOOL_SCORER_API_KEY")
+            .or_else(|| non_empty_env(&self.scorer.api_key_env))
             .map(SecretString::new)
+    }
+
+    /// Returns `"decisions"` only when Decisions mode is configured AND all required
+    /// parameters (`base_url`, `api_key`, and at least one `model`) are present;
+    /// otherwise `"rules"` (matching `ResilientScorer` runtime degradation).
+    pub fn effective_scorer_mode(&self) -> &'static str {
+        if self.scorer.mode == ScorerMode::Decisions
+            && self.resolved_scorer_base_url().is_some()
+            && self.resolved_scorer_api_key().is_some()
+            && !self.resolved_scorer_models().is_empty()
+        {
+            "decisions"
+        } else {
+            "rules"
+        }
     }
 
     pub fn db_path(&self) -> PathBuf {
@@ -944,6 +940,16 @@ pub fn check_file_mode_0600(path: &Path) -> Result<(), ResiPoolError> {
 #[cfg(not(unix))]
 pub fn check_file_mode_0600(_path: &Path) -> Result<(), ResiPoolError> {
     Ok(())
+}
+
+fn non_empty_env(name: &str) -> Option<String> {
+    if name.trim().is_empty() {
+        return None;
+    }
+    std::env::var(name)
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
 }
 
 fn parse_env_bool(raw: &str) -> Option<bool> {
@@ -1062,16 +1068,33 @@ mod tests {
     #[test]
     fn scorer_resolves_single_model_without_hardcoded_defaults() {
         let mut cfg: Config = toml::from_str(include_str!("../config/config.example.toml")).unwrap();
+        cfg.scorer.base_url_env = "TEST_SCORER_BASE_URL_A".into();
+        cfg.scorer.api_key_env = "TEST_SCORER_API_KEY_A".into();
+        cfg.scorer.model_env = "TEST_SCORER_MODEL_A".into();
+
         assert_eq!(cfg.scorer.mode, ScorerMode::Rules);
+        assert_eq!(cfg.effective_scorer_mode(), "rules");
         assert!(cfg.resolved_scorer_models().is_empty());
         assert!(cfg.resolved_scorer_base_url().is_none());
 
+        // Configured as decisions without API key degrades effective_scorer_mode to "rules"
+        cfg.scorer.mode = ScorerMode::Decisions;
         cfg.scorer.base_url = Some("https://decisions.example.com".into());
         cfg.scorer.model = Some("my-decision-model".into());
+        assert_eq!(cfg.effective_scorer_mode(), "rules");
+
+        std::env::set_var("TEST_SCORER_API_KEY_A", "sk-test-a");
+        assert_eq!(cfg.effective_scorer_mode(), "decisions");
+
+        // Explicit RESIPOOL_SCORER_* overrides take precedence over *_env
+        std::env::set_var("TEST_SCORER_MODEL_A", "from-dotenv-model");
+        std::env::set_var("RESIPOOL_SCORER_MODEL", "from-cli-override-model");
         assert_eq!(
-            cfg.resolved_scorer_base_url().as_deref(),
-            Some("https://decisions.example.com")
+            cfg.resolved_scorer_models(),
+            vec!["from-cli-override-model"]
         );
-        assert_eq!(cfg.resolved_scorer_models(), vec!["my-decision-model"]);
+        std::env::remove_var("RESIPOOL_SCORER_MODEL");
+        std::env::remove_var("TEST_SCORER_MODEL_A");
+        std::env::remove_var("TEST_SCORER_API_KEY_A");
     }
 }

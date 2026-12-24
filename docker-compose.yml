@@ -5,7 +5,8 @@ services:
     container_name: resipool
     restart: unless-stopped
     env_file:
-      - .env
+      - path: .env
+        required: false
     environment:
       RESIPOOL_CONFIG: /config/config.toml
       RESIPOOL_DATA_DIR: /data
@@ -17,8 +18,8 @@ services:
     ports:
       # REST status & control API
       - "127.0.0.1:18080:18080"
-      # Local mixed HTTP/SOCKS5 proxy slots (adjust range to match target_watermark N)
-      - "127.0.0.1:18001-18005:18001-18005"
+      # Local mixed HTTP/SOCKS5 proxy slots (default target_watermark = 3 -> 18001-18003; widen to 18001-18005 for 5 slots)
+      - "127.0.0.1:18001-18003:18001-18003"
     volumes:
       - ./config/config.toml:/config/config.toml:ro
       - ./lanes:/config/lanes:ro

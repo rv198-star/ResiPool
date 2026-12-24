@@ -277,7 +277,8 @@ pub async fn get_status(State(state): State<ApiState>) -> impl IntoResponse {
         "speed_test_jitter_mins": state.cfg.probe.speed_test_jitter_mins,
         "global_attempts_today": global_used,
         "global_daily_limit": state.cfg.quota.global_daily_max_attempts,
-        "scorer_mode": format!("{:?}", state.cfg.scorer.mode).to_lowercase(),
+        "scorer_mode": state.cfg.effective_scorer_mode(),
+        "scorer_configured_mode": format!("{:?}", state.cfg.scorer.mode).to_lowercase(),
         "scorer_usage": scorer_usage,
         "lanes": lane_views,
     }))
