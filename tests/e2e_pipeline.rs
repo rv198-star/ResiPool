@@ -224,6 +224,7 @@ fn base_test_config(ur_base: String, ip_api_base: String, target_port: u16) -> C
             api_key_env: Some("TEST_UNUSED".into()),
             enabled: true,
             control_proxy: None,
+            control_proxy_env: None,
         }],
         notify: Default::default(),
     };
@@ -798,25 +799,25 @@ async fn test_consecutive_transport_errors_trip_circuit_breaker_without_poisonin
 
 #[tokio::test]
 async fn test_decisions_api_priority_chain_failover_and_budget_fallback() {
-    let magpie_mock = MockServer::start().await;
+    let decision_mock = MockServer::start().await;
 
-    // Model 1 (gemini-decision-2) returns transient 503 -> should failover to Model 2 (gpt-6-luna)
+    // Primary model returns transient 503 -> should failover to configured fallback model
     Mock::given(method("POST"))
         .and(path("/v1/decisions"))
         .and(header("User-Agent", "resipool/0.1"))
-        .and(body_string_contains("gemini-decision/gemini-decision-2"))
+        .and(body_string_contains("\"decision-primary\""))
         .respond_with(ResponseTemplate::new(503).set_body_string("upstream busy"))
         .expect(1)
-        .mount(&magpie_mock)
+        .mount(&decision_mock)
         .await;
 
-    // Model 2 (gpt-6-luna) succeeds with real GA response shape
+    // Fallback model succeeds with real GA response shape
     Mock::given(method("POST"))
         .and(path("/v1/decisions"))
-        .and(body_string_contains("\"gpt-6-luna\""))
+        .and(body_string_contains("\"decision-fallback\""))
         .and(body_string_contains("est_mbps")) // verifies unambiguous Mbps unit!
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "model": "gpt-6-luna",
+            "model": "decision-fallback",
             "answers": [
                 {"name": "c000_action", "type": "choice", "choice": "try", "confidence": 0.90, "probabilities": [{"value": "try", "probability": 0.90}, {"value": "unsure", "probability": 0.06}, {"value": "skip", "probability": 0.04}]},
                 {"name": "c000_score", "type": "score", "score": 3.5, "confidence": 0.85, "probabilities": [{"label": "3", "value": 3, "probability": 0.5}, {"label": "4", "value": 4, "probability": 0.5}]},
@@ -828,12 +829,12 @@ async fn test_decisions_api_priority_chain_failover_and_budget_fallback() {
             "usage": {"input_tokens": 600, "output_tokens": 0, "total_tokens": 600}
         })))
         .expect(1)
-        .mount(&magpie_mock)
+        .mount(&decision_mock)
         .await;
 
     let db = Database::open_in_memory().unwrap();
     let http_client = DecisionsHttpClient::new(
-        &magpie_mock.uri(),
+        &decision_mock.uri(),
         "/v1/decisions",
         SecretString::new("sk-test-key"),
         DecisionDialect::OpenAiGa,
@@ -843,15 +844,20 @@ async fn test_decisions_api_priority_chain_failover_and_budget_fallback() {
     let chain = PriorityDecisionClient::new(
         http_client,
         vec![
-            "gemini-decision/gemini-decision-2".into(),
-            "gpt-6-luna".into(),
-            "typesafe/jev-latest".into(),
+            "decision-primary".into(),
+            "decision-fallback".into(),
         ],
         3,
     );
     let mut sc_cfg = resipool::config::ScorerConfig::default();
     sc_cfg.daily_max_calls = 1; // exhausts after 1 call
-    let scorer = DecisionsApiScorer::new(chain, sc_cfg, 1_000_000, db.clone());
+    let scorer = DecisionsApiScorer::new(
+        chain,
+        sc_cfg,
+        "decision-primary".into(),
+        1_000_000,
+        db.clone(),
+    );
 
     let cands = vec![
         CandidateFeature {
@@ -882,7 +888,7 @@ async fn test_decisions_api_priority_chain_failover_and_budget_fallback() {
         .unwrap();
     assert_eq!(results.len(), 2);
     assert_eq!(results[0].action, PreScoreAction::Try);
-    assert_eq!(results[0].scorer_kind, "decisions:gpt-6-luna");
+    assert_eq!(results[0].scorer_kind, "decisions:decision-fallback");
     assert_eq!(results[1].action, PreScoreAction::Skip);
     assert!(results[0].rank_score > results[1].rank_score);
 
@@ -1140,7 +1146,7 @@ async fn test_probe_two_stage_removal_and_pool_depleted_webhook() {
     assert_eq!(db.get_lane("lane-1").unwrap().unwrap().state, "idle");
 }
 
-/// Starts a simple HTTP CONNECT forward proxy (simulating a Mihomo Hy2 relay listener).
+/// Starts a simple HTTP CONNECT forward proxy (simulating an upstream relay listener).
 async fn start_mock_relay_proxy(
     alive_flag: Arc<Mutex<bool>>,
     seen_hits: Arc<Mutex<usize>>,

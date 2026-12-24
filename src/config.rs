@@ -47,6 +47,10 @@ pub struct GeneralConfig {
     pub urnetwork_base_url: String,
     pub ip_intel_base_url: String,
     pub enforce_secret_file_permissions: bool,
+    /// Optional default control-plane proxy URL (default None = direct connection).
+    pub default_control_proxy: Option<String>,
+    /// Optional env var holding default control-plane proxy URL.
+    pub default_control_proxy_env: Option<String>,
 }
 
 impl Default for GeneralConfig {
@@ -61,6 +65,8 @@ impl Default for GeneralConfig {
             urnetwork_base_url: "https://api.bringyour.com".to_string(),
             ip_intel_base_url: "http://ip-api.com".to_string(),
             enforce_secret_file_permissions: true,
+            default_control_proxy: None,
+            default_control_proxy_env: None,
         }
     }
 }
@@ -267,7 +273,7 @@ pub struct DataPlaneConfig {
     pub probe_timeout_secs: u64,
     /// If true and no `[[data_plane.relays]]` are configured, allow falling back to the lane's `control_proxy`.
     pub fallback_to_control_proxy: bool,
-    /// Ordered fallback relay pool (e.g. Hy2 listeners on a local Mihomo instance).
+    /// Ordered optional fallback relay pool (empty by default = direct connection).
     pub relays: Vec<RelayConfig>,
 }
 
@@ -409,8 +415,13 @@ impl Default for DecisionDialect {
 #[serde(default)]
 pub struct ScorerConfig {
     pub mode: ScorerMode,
+    /// Optional inline Decisions API base URL (overridden by env var if set).
+    pub base_url: Option<String>,
+    /// Env var name for Decisions API base URL (default: `DECISION_API_BASE_URL`).
     pub base_url_env: String,
+    /// Legacy alias for `base_url`; kept empty by default.
     pub default_base_url: String,
+    /// Env var name for Decisions API bearer token (default: `DECISION_API_KEY`).
     pub api_key_env: String,
     pub endpoint_path: String,
     pub dialect: DecisionDialect,
@@ -420,16 +431,23 @@ pub struct ScorerConfig {
     pub daily_max_input_tokens: u64,
     pub max_chain_attempts: usize,
     pub skip_confidence_threshold: f64,
-    pub models: Vec<String>,
+    /// Primary Decision model name (single model is sufficient for most deployments).
+    pub model: Option<String>,
+    /// Env var name for primary Decision model (default: `DECISION_API_MODEL`).
+    pub model_env: String,
+    /// Optional fallback models tried only if primary fails (also accepts legacy `models` key).
+    #[serde(default, alias = "models")]
+    pub fallback_models: Vec<String>,
 }
 
 impl Default for ScorerConfig {
     fn default() -> Self {
         Self {
             mode: ScorerMode::Rules,
-            base_url_env: "MAGPIE_BASE_URL".to_string(),
-            default_base_url: "https://magpie.72live.com".to_string(),
-            api_key_env: "MAGPIE_API_KEY".to_string(),
+            base_url: None,
+            base_url_env: "DECISION_API_BASE_URL".to_string(),
+            default_base_url: String::new(),
+            api_key_env: "DECISION_API_KEY".to_string(),
             endpoint_path: "/v1/decisions".to_string(),
             dialect: DecisionDialect::OpenAiGa,
             timeout_secs: 20,
@@ -438,14 +456,9 @@ impl Default for ScorerConfig {
             daily_max_input_tokens: 2_000_000,
             max_chain_attempts: 3,
             skip_confidence_threshold: 0.75,
-            models: vec![
-                "gemini-decision/gemini-decision-2".to_string(),
-                "gpt-6-luna".to_string(),
-                "typesafe/jev-latest".to_string(),
-                "opencode-go/gemini-decision-2".to_string(),
-                "opencode-go/gpt-6-luna-decision".to_string(),
-                "opencode-go/jev-1.14".to_string(),
-            ],
+            model: None,
+            model_env: "DECISION_API_MODEL".to_string(),
+            fallback_models: Vec::new(),
         }
     }
 }
@@ -458,7 +471,12 @@ pub struct LaneConfig {
     pub api_key_env: Option<String>,
     #[serde(default = "default_true")]
     pub enabled: bool,
+    /// Optional per-lane control-plane proxy URL (default None = direct).
+    #[serde(default)]
     pub control_proxy: Option<String>,
+    /// Optional env var name holding this lane's control-plane proxy URL.
+    #[serde(default)]
+    pub control_proxy_env: Option<String>,
 }
 
 fn default_true() -> bool {
@@ -587,6 +605,21 @@ impl Config {
                 "rules" => self.scorer.mode = ScorerMode::Rules,
                 "decisions" => self.scorer.mode = ScorerMode::Decisions,
                 _ => {}
+            }
+        }
+        if let Ok(v) = std::env::var("RESIPOOL_SCORER_BASE_URL") {
+            if !v.trim().is_empty() {
+                self.scorer.base_url = Some(v.trim().to_string());
+            }
+        }
+        if let Ok(v) = std::env::var("RESIPOOL_SCORER_MODEL") {
+            if !v.trim().is_empty() {
+                self.scorer.model = Some(v.trim().to_string());
+            }
+        }
+        if let Ok(v) = std::env::var("RESIPOOL_DEFAULT_CONTROL_PROXY") {
+            if !v.trim().is_empty() {
+                self.general.default_control_proxy = Some(v.trim().to_string());
             }
         }
         if let Ok(v) = std::env::var("RESIPOOL_IP_NET_COFFEE_ENABLED") {
@@ -737,16 +770,49 @@ impl Config {
                 );
             }
 
+            let default_cp = self.resolved_default_control_proxy();
+            let lane_cp = lane
+                .control_proxy_env
+                .as_deref()
+                .and_then(|env| std::env::var(env).ok())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    lane.control_proxy
+                        .as_deref()
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                })
+                .map(SecretString::new)
+                .or(default_cp);
+
             out.push(ResolvedLane {
                 lane_id: lane.lane_id.clone(),
                 label: lane.label.clone(),
                 cred_source,
                 api_key,
                 enabled: lane.enabled,
-                control_proxy: lane.control_proxy.as_ref().map(|s| SecretString::new(s)),
+                control_proxy: lane_cp,
             });
         }
         Ok(out)
+    }
+
+    pub fn resolved_default_control_proxy(&self) -> Option<SecretString> {
+        self.general
+            .default_control_proxy_env
+            .as_deref()
+            .and_then(|env| std::env::var(env).ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                self.general
+                    .default_control_proxy
+                    .as_deref()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            })
+            .map(SecretString::new)
     }
 
     pub fn resolved_api_token(&self) -> Option<SecretString> {
@@ -771,11 +837,51 @@ impl Config {
         Some((user.to_string(), SecretString::new(pass)))
     }
 
-    pub fn resolved_scorer_base_url(&self) -> String {
+    pub fn resolved_scorer_base_url(&self) -> Option<String> {
         std::env::var(&self.scorer.base_url_env)
             .ok()
-            .filter(|v| !v.trim().is_empty())
-            .unwrap_or_else(|| self.scorer.default_base_url.clone())
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .or_else(|| {
+                self.scorer
+                    .base_url
+                    .as_deref()
+                    .map(|v| v.trim().to_string())
+                    .filter(|v| !v.is_empty())
+            })
+            .or_else(|| {
+                let d = self.scorer.default_base_url.trim();
+                if d.is_empty() {
+                    None
+                } else {
+                    Some(d.to_string())
+                }
+            })
+    }
+
+    pub fn resolved_scorer_models(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        let primary = std::env::var(&self.scorer.model_env)
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .or_else(|| {
+                self.scorer
+                    .model
+                    .as_deref()
+                    .map(|v| v.trim().to_string())
+                    .filter(|v| !v.is_empty())
+            });
+        if let Some(m) = primary {
+            out.push(m);
+        }
+        for fb in &self.scorer.fallback_models {
+            let trimmed = fb.trim();
+            if !trimmed.is_empty() && !out.iter().any(|x| x == trimmed) {
+                out.push(trimmed.to_string());
+            }
+        }
+        out
     }
 
     pub fn resolved_scorer_api_key(&self) -> Option<SecretString> {
@@ -935,14 +1041,14 @@ mod tests {
     #[test]
     fn parses_relays_from_env_formats() {
         let csv = parse_relays_env(
-            "KR.OCI-KR-Hy2=http://192.168.5.20:10836, http://192.168.5.20:10816",
+            "relay-a=http://127.0.0.1:10801, http://127.0.0.1:10802",
         )
         .unwrap();
         assert_eq!(csv.len(), 2);
-        assert_eq!(csv[0].name, "KR.OCI-KR-Hy2");
-        assert_eq!(csv[0].proxy, "http://192.168.5.20:10836");
+        assert_eq!(csv[0].name, "relay-a");
+        assert_eq!(csv[0].proxy, "http://127.0.0.1:10801");
         assert_eq!(csv[1].name, "relay-2");
-        assert_eq!(csv[1].proxy, "http://192.168.5.20:10816");
+        assert_eq!(csv[1].proxy, "http://127.0.0.1:10802");
 
         let json_list = parse_relays_env(
             r#"[{"name":"us-1","proxy":"socks5h://127.0.0.1:1080","use_tls":true}]"#,
@@ -951,5 +1057,21 @@ mod tests {
         assert_eq!(json_list.len(), 1);
         assert_eq!(json_list[0].name, "us-1");
         assert!(json_list[0].use_tls);
+    }
+
+    #[test]
+    fn scorer_resolves_single_model_without_hardcoded_defaults() {
+        let mut cfg: Config = toml::from_str(include_str!("../config/config.example.toml")).unwrap();
+        assert_eq!(cfg.scorer.mode, ScorerMode::Rules);
+        assert!(cfg.resolved_scorer_models().is_empty());
+        assert!(cfg.resolved_scorer_base_url().is_none());
+
+        cfg.scorer.base_url = Some("https://decisions.example.com".into());
+        cfg.scorer.model = Some("my-decision-model".into());
+        assert_eq!(
+            cfg.resolved_scorer_base_url().as_deref(),
+            Some("https://decisions.example.com")
+        );
+        assert_eq!(cfg.resolved_scorer_models(), vec!["my-decision-model"]);
     }
 }

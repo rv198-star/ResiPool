@@ -13,7 +13,7 @@
    - 交付开箱即用的多阶段构建 `Dockerfile` 与 `docker-compose.yml`，支持挂载配置/数据目录与 `.env` 注入。
 2. **节点生命周期修订为“常持 + 失效补新 + 手动淘汰”**：节点入池后持续保活，探活复核确认失效/出口变脏或通过 REST API / CLI 手动 `retire` 后自动低速补筛新 IP。
 3. **全参数可配置化与 5–10 账号池支持**：账号 `api_key`（支持 `.env` 或独立 `0600` 文件）、维护数量 `N`、筛选硬门槛（国家、双 false、最低带宽、最大延迟、探针开关、城市/ISP/ASN 名单）、配额与冷却、端口段与 REST 鉴权全量可配置；架构弹性支持 1–10+ 条 lane（并发筛选上限默认 3）。
-4. **纯 Decisions API 主备链（实测通过，绝不用普通 Chat 模型）**：`https://magpie.72live.com/v1/decisions`（GA 协议）实测验证 `gemini-decision/gemini-decision-2` → `gpt-6-luna` → `typesafe/jev-latest` → `opencode-go/*` 全通，借鉴 Quanthus `PriorityBackend` 故障转移，全链不可用自动降级纯规则 `RuleScorer`。
+4. **可选 Decisions API 打分（默认纯规则开箱即用，绝不用普通 Chat 模型）**：支持任意兼容 `/v1/decisions`（GA 协议）的服务，仅需配置 `DECISION_API_BASE_URL`、`DECISION_API_KEY` 与单个 `DECISION_API_MODEL`（可按需追加可选 `fallback_models`），异常或未配置时自动降级纯规则 `RuleScorer`。
 5. **实测工程防呆与 8 Mbps 门槛**：纳入 `GET /network/proxies` 启动对账、连续传输错误熔断器、按失败原因分档冷却、每 lane 可选 `control_proxy`，以及剥离握手 TTFB 的 4 MB 稳态测速（默认 ≥ 8 Mbps / 1 MB/s，可配）。
 
 ---
@@ -39,7 +39,7 @@ URnetwork（ur.io，运营方 BringYour）是众包住宅代理网络：真实�
 - **常持保活、失效补新**：健康节点只要在线就一直持有并定期探活；探活复核确认失效/出口变脏，或人工触发 `retire` 后，自动低速补筛恢复水位。
 - **全参数可配置化**：账号 API Key、维护数量 `N`、筛选硬门槛（延迟上限、带宽下限、目标国家、双 false、黑白名单）、探活/冷却/配额、打分链与端口段均由配置与环境变量驱动。
 - **Docker 一键部署 + 本地多端口 HTTP/SOCKS5 代理 + REST 状态接口**：`N` 个池槽位分别映射 `N` 个固定本地代理端口（每端口同时支持 HTTP 与 SOCKS5），并提供 REST API 输出所有槽位的延迟、带宽、出口 IP、归属地、ISP/纯度与对应端口。
-- 筛选决策严格采用 **Decisions API**（绝不用普通 Chat 模型）：经 `magpie.72live.com/v1/decisions` 驱动 `gemini-decision-2`（主）+ `gpt-6-luna` / `typesafe/jev-latest`（主备链），不可用时自动降级纯规则。
+- 筛选决策默认使用纯规则，可选启用 **Decisions API**（绝不用普通 Chat 模型）：经配置的 `$DECISION_API_BASE_URL/v1/decisions` 驱动指定 Decision 模型，不可用时自动降级纯规则。
 - 全程免费档、频率克制、日常静默（仅异常告警）。
 
 ### 3. 非目标
@@ -63,7 +63,7 @@ URnetwork（ur.io，运营方 BringYour）是众包住宅代理网络：真实�
 | 账号 Lane | 一个 URnetwork 免费账号（独立 `api_key` `urn_...`）= 一条独立通道。免费档每账号最多 1 个活跃代理，故 **1 条 lane 同时只能持有 1 个节点或执行 1 次筛选** |
 | 节点池水位 | 目标 `ready` 健康节点数（默认 3，可配 1–5）。有效水位不超过可用 lane 数；生产规划 **5–10 条 lane** 支撑水位 3（3 条常持 + 其余空闲轮换冗余，并限制同时筛选并发度 ≤ 3） |
 | 候选 Provider | 从 `find-providers2` 拉取到的待验 provider（附带标注城市/州、`provider_count`、`estimated_bytes_per_second`、`tier`、来源池） |
-| 验前打分 | 批量对候选做决策排序（规则打分或 `gemini-decision-2`）：输出 `try / unsure / skip`、期望分与主因信号 |
+| 验前打分 | 批量对候选做决策排序（纯规则或配置的 Decisions API 模型）：输出 `try / unsure / skip`、期望分与主因信号 |
 | 验后打分 | 对通过硬标准但落入模糊地带的实测出口做复核：输出 `keep / observe / drop` 与家宽概率 |
 | 常持节点 (`ready`) | 已验通并持续保活的池内节点，按 4h ± 抖动探活，直至确认下线或手动 `retire` |
 | 观察节点 (`observe`) | 实测通过硬标准但 ISP/城市特征模糊的短期观察节点（占 1 条 lane 槽位，超时未转正即销毁） |
@@ -93,22 +93,18 @@ URnetwork（ur.io，运营方 BringYour）是众包住宅代理网络：真实�
   - `estimated_bytes_per_second` 处于家宽甜区（默认约 **1 MB/s – 15 MB/s**，即 8–120 Mbps）优先加权；
   - 明显过低（如 `< 750 KB/s`，约 6 Mbps 以下，大概率过不了 8 Mbps 实测下限）与异常超高（如 `> 40 MB/s`，高度疑似机房对称千兆/万兆口）均降权。
 
-#### 6.3 可插拔验前打分（纯规则 + Magpie Decisions API 主备链）
+#### 6.3 可插拔验前打分（默认纯规则 + 可选 Decisions API）
 
 - **硬约束：只使用专用 Decisions API，不使用普通 Chat 模型生成 JSON。**
 - 统一抽象 `PreScorer` 接口（输入绝不含任何凭据，统一输出结构化 `action: try/unsure/skip`、`resi_score`、`confidence`、`signal` 标签）：
-  - **`rules`（M1 默认）**：基于来源池加权（小城镇优先）+ 带宽甜区曲线 + `provider_count` 密度 + SQLite 历史同城/同州实测命中率平滑先验计算综合排序分。
-  - **`decisions`（Magpie `POST /v1/decisions`，统一 OpenAI Decisions API GA 协议，借鉴 Quanthus `decision_api` 主备链）**：
-    - 主备模型优先级链（均已实测返回 `200 OK`，无需切协议）：
-      1. `gemini-decision/gemini-decision-2`（主用，零输出 token）
-      2. `gpt-6-luna`（备 1，OpenAI Luna Decision API，零输出 token）
-      3. `typesafe/jev-latest`（备 2，Typesafe Jev Decision API）
-      4. `opencode-go/gemini-decision-2` / `opencode-go/gpt-6-luna-decision` / `opencode-go/jev-1.14`（可选二级备通道）
+  - **`rules`（默认）**：基于来源池加权（小城镇优先）+ 带宽甜区曲线 + `provider_count` 密度 + SQLite 历史同城/同州实测命中率平滑先验计算综合排序分。
+  - **`decisions`（任意兼容 `POST /v1/decisions` 的网关，OpenAI Decisions API GA 协议）**：
+    - 仅需配置 `DECISION_API_BASE_URL`、`DECISION_API_KEY` 与单个 `DECISION_API_MODEL`（可按需可选填 `fallback_models`）；
     - 批量评估：单次请求支持 **1–400 题数组**，每批 50–100 个候选 × 3 题 = 150–300 题，1 次请求完成：
-      - 共享 `input` 放匿名证据槽 `c001`..`c050`（含来源池、城市/州、`provider_count`、显式换算后的 `est_mbps` 与 `est_MB_per_sec`、tier 及 SQLite 历史城市命中率，借鉴 Quanthus 的 `只读证据槽 c001` 槽位隔离提示）；
+      - 共享 `input` 放匿名证据槽 `c001`..`c050`（含来源池、城市/州、`provider_count`、显式换算后的 `est_mbps` 与 `est_MB_per_sec`、tier 及 SQLite 历史城市命中率）；
       - 每槽 3 道题：`{slot}_action`（`choice`：`try/unsure/skip`）、`{slot}_score`（`score`：0–4 有序量表）、`{slot}_signal`（`choice`：结构化主因标签，取代自由文本“一句理由”）。
-    - 故障转移与降级：仅对传输错误、超时与瞬态 HTTP 状态（`408/409/425/429/500/502/503/504`）自动切链上个模型，4xx 鉴权/schema 错立即失败不放大成本；整链耗尽或触达日预算上限时无感降级 `rules`。
-    - 兼容保留 `/v1/systemone`（`openrouter-alpha` 方言）作为协议级可选适配。
+    - 故障转移与降级：仅对传输错误、超时与瞬态 HTTP 状态（`408/409/425/429/500/502/503/504`）切往可选 `fallback_models`，4xx 鉴权/schema 错立即失败不放大成本；不可用或触达日预算上限时无感降级 `rules`。
+    - 兼容保留 `/v1/systemone`（`systemone-alpha` 方言）作为协议级可选适配。
 
 #### 6.4 实测验证流水线（每 lane 串行）
 
@@ -207,16 +203,16 @@ URnetwork（ur.io，运营方 BringYour）是众包住宅代理网络：真实�
 ### 9. 里程碑
 
 - **M1（单 Lane 完整闭环 + 本地多端口 HTTP/SOCKS5 代理 + REST API）**：Rust 工程初始化、全参数化配置、SQLite Schema 与迁移、URnetwork 客户端与启动对账、双池候选生成、`RuleScorer`、实测验证（含分离计时延迟/测速与传输熔断器）、常持探活、本地混合协议代理网关（HTTP + SOCKS5 per slot）、Axum REST API、CLI 与通用 Webhook 告警、全链路 mock 集成测试。
-- **M2（接入 Magpie Decisions API 主备链并做对照）**：对接已实测通过的 `https://magpie.72live.com/v1/decisions`（主用 `gemini-decision/gemini-decision-2`，主备链含 `gpt-6-luna`、`typesafe/jev-latest` 与 `opencode-go/*`），在真实标签库上与 `RuleScorer` 做命中率、延迟与成本对照。
+- **M2（可选接入 Decisions API 并做对照）**：通过通用 `DECISION_API_BASE_URL` + `DECISION_API_KEY` + 单 `DECISION_API_MODEL` 对接兼容 `/v1/decisions` 的网关，在真实标签库上与 `RuleScorer` 做命中率、延迟与成本对照。
 - **M3（多 Lane 并发协调 5–10 账号）**：多账号 lane 轮换调度、并发上限仲裁、共享冷却库、错峰启动与 per-lane `control_proxy` 验证（开发联调仅需 2 个测试账号即可验证全套逻辑）。
 - **M4（Docker 镜像交付与运营调优）**：多阶段构建精简 `Dockerfile` + `docker-compose.yml` + 健康检查验证，基于真实标签数据回流迭代机房城市/ASN 名单与带宽甜区参数。
 
 ### 10. 风险与已知约束
 
 - **5–10 多账号风控**：同一宿主公网 IP 挂载 5–10 个免费账号比 3–5 个更容易触发同 IP 关联风控。缓解：通过 `max_concurrent_screening_lanes = 3` 限制瞬时并发、空闲 lane 轮换稀释单号频次、水位即停，并利用预留的 per-lane `control_proxy` 将账号分组分散到不同前置出口 IP。
-- **`magpie.72live.com` Decisions API 实测备忘（2026-12-23 已全部验证 200 OK）**：
+- **Decisions API 协议备忘**：
   - 网关经 Cloudflare 防护，客户端必须显式设置标准 `User-Agent`（如 `resipool/0.1`），否则默认脚本 UA 返回 `403 (1010)`；
-  - 决策模型不会出现在 `/v1/models` 列表中，须显式指定带前缀或精确模型名调用 `POST /v1/decisions`（GA 方言）：`gemini-decision/gemini-decision-2`、`gpt-6-luna`、`typesafe/jev-latest`、`opencode-go/gemini-decision-2`、`opencode-go/gpt-6-luna-decision`、`opencode-go/jev-1.14` 均已实测返回 `200 OK`（`/v1/systemone` 同样 `200 OK`）；
+  - 决策模型可能不会出现在 `/v1/models` 列表中，须显式指定 `DECISION_API_MODEL` 调用 `POST /v1/decisions`（GA 方言，也兼容 `/v1/systemone`）；
   - 实测发现若输入字段命名为 `est_bps` 传原始字节数，模型易误解为 bits/s 从而误判低于 8 Mbps，因此请求体必须显式输出 `est_mbps` 与 `est_MB_per_sec`。
 - **出口分类数据源误差**：`ip-api` 对部分住宅宽带或小型机房存在误判，靠本地黑白名单 + 验后打分 + 预留第二情报源插槽兜底。
 - **平台可用性与隐私边界**：URnetwork 免费托管代理路径不提供端到端隐私保障，严格限定一次性注册/普通浏览用途。
@@ -227,8 +223,8 @@ URnetwork（ur.io，运营方 BringYour）是众包住宅代理网络：真实�
 
 ### ADR-001：严格采用专用 Decisions API 主备链打分（不用普通 Chat 模型），且不推翻硬规则
 
-- **背景**：验前阶段信息不完整（标注城市常漂移），需要批量语义常识排序；验后阶段硬指标（双 false、美国、出口稳定、≥8 Mbps）是确定性的。与普通 Chat 模型生成 JSON 相比，专用 Decisions API 零自由文本漂移、直接输出校准概率与连续期望分，且 2026-12-23 已在 `magpie.72live.com/v1/decisions` 实测验证 `gemini-decision/gemini-decision-2`、`gpt-6-luna`、`typesafe/jev-latest` 全链畅通。
-- **决策**：绝不采用普通 Chat 模型补全；采用 `PreScorer` / `PostScorer` 可插拔 trait，外部打分统一走 Magpie `/v1/decisions`（OpenAI Decisions GA 协议）+ 借鉴 Quanthus 的有序主备故障转移链（主 `gemini-decision/gemini-decision-2` → 备 `gpt-6-luna` → `typesafe/jev-latest` → `opencode-go/*`）。硬规则不可被模型推翻；整链不可用或超预算自动降级 `RuleScorer`。
+- **背景**：验前阶段信息不完整（标注城市常漂移），需要批量语义常识排序；验后阶段硬指标（双 false、出口稳定、速度达标）是确定性的。与普通 Chat 模型生成 JSON 相比，专用 Decisions API 零自由文本漂移、直接输出校准概率与连续期望分；未配置时自动降级纯规则。
+- **决策**：绝不采用普通 Chat 模型补全；采用 `PreScorer` / `PostScorer` 可插拔 trait，默认纯规则运行，可选通过通用 `DECISION_API_BASE_URL` + `DECISION_API_KEY` + 单 `DECISION_API_MODEL` 对接 `/v1/decisions`（OpenAI Decisions GA 协议，按需支持可选 `fallback_models`）。硬规则不可被模型推翻；不可用或超预算自动降级 `RuleScorer`。
 - **后果**：零 JSON 解析漂移、百毫秒至秒级单批评估 50–100 个候选、多模型自动高可用；需要持续维护硬规则名单与标签库。
 
 ### ADR-002：多账号并行 Lane（弹性支持 5–10 账号）+ 并发上限与轮换仲裁

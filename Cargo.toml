@@ -1,6 +1,6 @@
 [package]
 name = "resipool"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Low-frequency US residential proxy pool coordinator for URnetwork with local HTTP/SOCKS5 gateway, REST API, and Decisions API scoring"
 

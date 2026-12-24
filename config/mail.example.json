@@ -1,0 +1,37 @@
+{
+  "provider": "http_api",
+  "domain": "example.com",
+  "create": {
+    "method": "POST",
+    "url": "https://mail-api.example.com/api/mailboxes",
+    "headers": {
+      "Authorization": "Bearer ${TEMPMAIL_API_TOKEN}"
+    },
+    "body": {
+      "name": "{local_part}",
+      "domain": "{domain}"
+    },
+    "address_path": "address",
+    "token_path": "token"
+  },
+  "list": {
+    "method": "GET",
+    "url": "https://mail-api.example.com/api/mailboxes/{address_url}/messages",
+    "headers": {
+      "Authorization": "Bearer {token}"
+    },
+    "items_path": "messages",
+    "id_path": "id",
+    "subject_path": "subject",
+    "text_path": "text"
+  },
+  "read": {
+    "method": "GET",
+    "url": "https://mail-api.example.com/api/messages/{id}",
+    "headers": {
+      "Authorization": "Bearer {token}"
+    },
+    "subject_path": "subject",
+    "text_path": "text"
+  }
+}

@@ -7,6 +7,9 @@ export_delivery_files = false
 delivery_dir = "./data/delivery"
 urnetwork_base_url = "https://api.bringyour.com"
 ip_intel_base_url = "http://ip-api.com"
+# Optional default control-plane proxy (omit for direct connection)
+# default_control_proxy = "http://127.0.0.1:10801"
+# default_control_proxy_env = "RESIPOOL_DEFAULT_CONTROL_PROXY"
 
 [proxy]
 bind_addr = "127.0.0.1"
@@ -72,21 +75,25 @@ require_google_204 = true
 require_x_200 = true
 
 [data_plane]
-# Try direct connection to URnetwork edge first (using https_proxy_port TLS wrapper).
+# Direct connection to URnetwork edge by default (no relay required).
 prefer_direct = true
 direct_use_https_proxy = true
 benchmark_rounds = 2
 direct_max_latency_ms = 3500
 probe_timeout_secs = 12
 fallback_to_control_proxy = false
-# Optional fallback relay pool (e.g. Hy2 listeners on local Mihomo).
-# Can also be overridden via env var:
-#   RESIPOOL_DATA_PLANE_RELAYS="name1=http://host:port,name2=socks5h://host:port"
-#   (or JSON array: '[{"name":"name1","proxy":"http://host:port","use_tls":false}]')
+# Optional fallback upstream relay pool (tried only if direct fails or is slow).
+# Can also be supplied via env var:
+#   RESIPOOL_DATA_PLANE_RELAYS="relay-1=http://host:port,relay-2=socks5h://host:port"
+#   (or JSON array: '[{"name":"relay-1","proxy":"http://host:port","use_tls":false}]')
 # Each TOML entry also supports `proxy_env = "ENV_VAR_NAME"` instead of inline `proxy`.
 # [[data_plane.relays]]
 # name = "relay-1"
-# proxy = "http://127.0.0.1:10836"
+# proxy = "http://127.0.0.1:10801"
+#
+# [[data_plane.relays]]
+# name = "relay-2"
+# proxy_env = "RESIPOOL_RELAY_2_PROXY"
 
 [candidates]
 small_city_max_provider_count = 6
@@ -113,10 +120,15 @@ too_slow_or_unstable = 168
 no_exit = 24
 
 [scorer]
-mode = "decisions"
-base_url_env = "MAGPIE_BASE_URL"
-default_base_url = "https://magpie.72live.com"
-api_key_env = "MAGPIE_API_KEY"
+# Default: pure deterministic rules (zero external AI dependency).
+# Switch to `mode = "decisions"` and configure base_url + api_key + model to enable Decisions API scoring.
+mode = "rules"
+base_url_env = "DECISION_API_BASE_URL"
+api_key_env = "DECISION_API_KEY"
+model_env = "DECISION_API_MODEL"
+# base_url = "https://your-decisions-gateway.example.com"
+# model = "your-decision-model"
+# fallback_models = []
 endpoint_path = "/v1/decisions"
 dialect = "openai-ga"
 timeout_secs = 20
@@ -125,14 +137,6 @@ daily_max_calls = 100
 daily_max_input_tokens = 2000000
 max_chain_attempts = 3
 skip_confidence_threshold = 0.75
-models = [
-  "gemini-decision/gemini-decision-2",
-  "gpt-6-luna",
-  "typesafe/jev-latest",
-  "opencode-go/gemini-decision-2",
-  "opencode-go/gpt-6-luna-decision",
-  "opencode-go/jev-1.14"
-]
 
 [[lanes]]
 lane_id = "lane-1"
@@ -140,7 +144,9 @@ label = "acc-1"
 cred_file = "./lanes/lane-1.json"
 # api_key_env = "URNETWORK_LANE1_API_KEY"
 enabled = true
-# control_proxy = "socks5h://user:pass@1.2.3.4:1080"
+# Optional per-lane control-plane proxy (omit for direct connection)
+# control_proxy = "socks5h://user:pass@127.0.0.1:1080"
+# control_proxy_env = "URNETWORK_LANE1_CONTROL_PROXY"
 
 [notify]
 dedup_minutes = 60

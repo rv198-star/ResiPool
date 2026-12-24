@@ -1201,7 +1201,7 @@ impl Coordinator {
                     "periodic 4MB speed test completed"
                 );
             } else {
-                // Layer 1: Try alternate data-plane routes (direct <-> Hy2 relays) on the SAME exit IP first!
+                // Layer 1: Try alternate data-plane routes (direct <-> configured fallback relays) on the SAME exit IP first!
                 let http_port = node.edge_http_port.unwrap_or(node.proxy_port);
                 let cp = self
                     .lane_control_proxies

@@ -331,13 +331,10 @@ sequenceDiagram
 
 ### 4.4 可插拔打分层：纯 Decisions API 主备链（借鉴 Quanthus `decision_api`）
 
-> **2026-12-23 `magpie.72live.com` 实网验证结果（全部返回 `200 OK`）**：
-> - 统一接口：`POST https://magpie.72live.com/v1/decisions`（OpenAI Decisions API GA 方言，单次 1–400 题数组），鉴权 `Authorization: Bearer $MAGPIE_API_KEY`，必须带正常 `User-Agent: resipool/0.1`（避免 Cloudflare 1010 拦截）。
-> - 注意：决策模型不出现在 `/v1/models` 列表中，但以下精确模型 ID 均已实网验证 `200 OK`：
->   - **主模型**：`gemini-decision/gemini-decision-2`（也支持 `google/gemini-decision-2`、`opencode-go/gemini-decision-2`；`output_tokens = 0`）
->   - **备 1（Luna）**：`gpt-6-luna`（以及 `opencode-go/gpt-6-luna-decision`；实测 ~926 ms，`output_tokens = 0`；注意不可用 `auto/gpt-6-luna`，后者会落到不支持 Decisions API 的 CPR 通道）
->   - **备 2（Jev）**：`typesafe/jev-latest`（以及 `opencode-go/jev-1.14`；实测 ~852 ms）
-> - 同一批模型在 `/v1/systemone`（`openrouter-alpha` 方言）同样全部 `200 OK`，协议层可作为兼容备选方言保留。
+> **Decisions API 协议备忘**：
+> - 统一接口：`POST $DECISION_API_BASE_URL/v1/decisions`（OpenAI Decisions API GA 方言，单次 1–400 题数组），鉴权 `Authorization: Bearer $DECISION_API_KEY`，必须带正常 `User-Agent: resipool/0.1`（避免 WAF 拦截）。
+> - 默认仅需通过 `DECISION_API_MODEL` 或 `scorer.model` 指定单个 Decision 模型（如需要高可用，可选配置 `fallback_models`）。
+> - 协议层同时兼容 `/v1/systemone`（`systemone-alpha` 方言）作为可选适配。
 > - **绝不使用普通 Chat 模型生成 JSON。**
 
 #### Rust Trait 与 PriorityChain 故障转移设计（对齐 Quanthus `providers.py`）
@@ -381,7 +378,7 @@ pub trait PostScorer: Send + Sync {
 
 ```json
 {
-  "model": "gemini-decision/gemini-decision-2",
+  "model": "<your-decision-model>",
   "input": "{\"policy\":{\"min_mbps\":8.0,\"goal\":\"US genuine residential home broadband\"},\"city_history\":{\"Raleigh,NC\":\"1/1\",\"Ogden,UT\":\"0/3\"},\"slots\":{\"c001\":{\"source\":\"city\",\"city\":\"Durham\",\"state\":\"NC\",\"provider_count\":2,\"est_mbps\":25.6,\"est_MB_per_sec\":3.2,\"tier\":1},\"c002\":{\"source\":\"national\",\"city\":\"Piscataway\",\"state\":\"NJ\",\"provider_count\":null,\"est_mbps\":680.0,\"est_MB_per_sec\":85.0,\"tier\":1}}}",
   "questions": [
     {
@@ -423,7 +420,7 @@ pub trait PostScorer: Send + Sync {
 }
 ```
 
-**已实测确认的响应结构（`gemini-decision-2` / `gpt-6-luna` / `typesafe/jev-latest` 统一）**：
+**标准响应结构（OpenAI Decisions API GA 协议）**：
 - `answers[]` 按请求顺序返回，每项含 `name`、`type`（`predicate` / `choice` / `score` / `refusal`）：
   - `predicate` → `probability: f64`
   - `choice` → `choice: String`, `confidence: f64`, `probabilities: [{ value, probability }]`
@@ -899,8 +896,9 @@ no_exit = 24                # 24 小时
 
 [scorer]
 mode = "rules"                        # "rules" | "decisions"
-base_url_env = "MAGPIE_BASE_URL"      # 从 .env 或环境变量读取，默认 https://magpie.72live.com
-api_key_env = "MAGPIE_API_KEY"        # 从 .env (0600, gitignored) 或环境变量读取
+base_url_env = "DECISION_API_BASE_URL" # 从 .env 或环境变量读取
+api_key_env = "DECISION_API_KEY"       # 从 .env (0600, gitignored) 或环境变量读取
+model_env = "DECISION_API_MODEL"       # 指定单个 Decision Model（也支持可选 fallback_models）
 endpoint_path = "/v1/decisions"       # 统一 OpenAI Decisions API GA 协议
 dialect = "openai-ga"                 # "openai-ga" | "systemone-alpha"
 timeout_secs = 20
@@ -909,14 +907,8 @@ daily_max_calls = 20
 daily_max_input_tokens = 200000
 max_chain_attempts = 3
 
-models = [
-  "gemini-decision/gemini-decision-2",
-  "gpt-6-luna",
-  "typesafe/jev-latest",
-  "opencode-go/gemini-decision-2",
-  "opencode-go/gpt-6-luna-decision",
-  "opencode-go/jev-1.14"
-]
+# model = "your-decision-model"        # 也可通过 DECISION_API_MODEL 环境变量注入
+fallback_models = []                  # 可选备选模型列表（默认留空）
 
 # 每条 lane 支持 cred_file (0600 JSON) 或 api_key_env (从 .env 读取)，二选一
 [[lanes]]
@@ -941,7 +933,7 @@ dedup_minutes = 60
   - Stage 2 (`runtime`)：`debian:bookworm-slim`（仅含 `ca-certificates`、`curl` 用于健康检查、非 root `resipool` 用户），拷贝单二进制 `/usr/local/bin/resipool`，镜像体积紧凑；
   - `HEALTHCHECK --interval=30s --timeout=5s CMD curl -fsS http://127.0.0.1:18080/healthz || exit 1`。
 - **`docker-compose.yml`**：
-  - `env_file: .env`（注入 `MAGPIE_API_KEY`、可选 `URNETWORK_LANE*_API_KEY`、`RESIPOOL_API_TOKEN`、`RESIPOOL_PROXY_PASS`）；
+  - `env_file: .env`（可选注入 `DECISION_API_BASE_URL` / `DECISION_API_KEY` / `DECISION_API_MODEL`、可选 `URNETWORK_LANE*_API_KEY`、`RESIPOOL_API_TOKEN`、`RESIPOOL_PROXY_PASS`）；
   - 挂载 `./config:/config:ro`、`./lanes:/config/lanes:ro`、`./data:/data`；
   - 映射端口：`127.0.0.1:18080:18080`（REST API）与 `127.0.0.1:18001-18005:18001-18005`（按 `N` 调整，宿主机默认仅监听回环或按需改内网 IP）。
 

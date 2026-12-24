@@ -1,8 +1,9 @@
-//! Read-only live smoke test against real URnetwork API + Magpie Decisions API.
+//! Read-only live smoke test against real URnetwork API + configured Decisions API.
 //! Strictly READ-ONLY: NEVER calls `auth-client` or `remove-client`, leaving any active
 //! residential proxy untouched.
 //!
 //! Run manually with:
+//!   DECISION_API_BASE_URL=https://... DECISION_API_KEY=... DECISION_API_MODEL=... \
 //!   cargo test --test live_readonly_smoke -- --ignored --nocapture
 
 use std::path::PathBuf;
@@ -16,7 +17,7 @@ use resipool::urnetwork::client::UrNetworkClient;
 
 #[tokio::test]
 #[ignore]
-async fn live_readonly_urnetwork_candidates_to_magpie_decisions_api() {
+async fn live_readonly_urnetwork_candidates_to_decisions_api() {
     let _ = dotenvy::dotenv();
 
     let mut cfg = Config {
@@ -42,6 +43,7 @@ async fn live_readonly_urnetwork_candidates_to_magpie_decisions_api() {
             api_key_env: None,
             enabled: true,
             control_proxy: None,
+            control_proxy_env: None,
         }],
         notify: Default::default(),
     };
@@ -80,7 +82,7 @@ async fn live_readonly_urnetwork_candidates_to_magpie_decisions_api() {
 
     let sample: Vec<_> = cands.into_iter().take(5).collect();
 
-    // 3. Score real candidates via Magpie Decisions API (gemini-decision/gemini-decision-2)
+    // 3. Score real candidates via configured Decisions API
     let scorer = ResilientScorer::from_config(&cfg, db.clone());
     let scored = scorer
         .score_pre_batch(&sample, &HistoricalStats::default())

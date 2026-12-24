@@ -133,6 +133,7 @@ pub trait PostScorer: Send + Sync {
 pub struct DecisionsApiScorer {
     chain: PriorityDecisionClient,
     cfg: ScorerConfig,
+    primary_model: String,
     min_mbps: f64,
     db: Database,
 }
@@ -141,12 +142,14 @@ impl DecisionsApiScorer {
     pub fn new(
         chain: PriorityDecisionClient,
         cfg: ScorerConfig,
+        primary_model: String,
         min_speed_bytes_per_sec: u64,
         db: Database,
     ) -> Self {
         Self {
             chain,
             cfg,
+            primary_model,
             min_mbps: (min_speed_bytes_per_sec as f64) * 8.0 / 1_000_000.0,
             db,
         }
@@ -323,14 +326,8 @@ impl DecisionsApiScorer {
         }))
         .map_err(|e| ScorerError::Schema(e.to_string()))?;
 
-        let primary_model = self
-            .cfg
-            .models
-            .first()
-            .cloned()
-            .unwrap_or_else(|| "gemini-decision/gemini-decision-2".to_string());
         let req = DecisionRequest {
-            model: primary_model,
+            model: self.primary_model.clone(),
             input,
             questions,
         };
@@ -457,15 +454,8 @@ impl PostScorer for DecisionsApiScorer {
         }))
         .map_err(|e| ScorerError::Schema(e.to_string()))?;
 
-        let primary_model = self
-            .cfg
-            .models
-            .first()
-            .cloned()
-            .unwrap_or_else(|| "gemini-decision/gemini-decision-2".to_string());
-
         let req = DecisionRequest {
-            model: primary_model,
+            model: self.primary_model.clone(),
             input,
             questions: vec![
                 DecisionQuestion::Choice {
@@ -553,9 +543,13 @@ impl ResilientScorer {
     pub fn from_config(cfg: &Config, db: Database) -> Self {
         let rules = RuleScorer::new(cfg.candidates.clone());
         let decisions = if cfg.scorer.mode == ScorerMode::Decisions {
-            match cfg.resolved_scorer_api_key() {
-                Some(key) => {
-                    let base = cfg.resolved_scorer_base_url();
+            let models = cfg.resolved_scorer_models();
+            match (
+                cfg.resolved_scorer_base_url(),
+                cfg.resolved_scorer_api_key(),
+                models.first().cloned(),
+            ) {
+                (Some(base), Some(key), Some(primary_model)) => {
                     match DecisionsHttpClient::new(
                         &base,
                         &cfg.scorer.endpoint_path,
@@ -566,12 +560,13 @@ impl ResilientScorer {
                         Ok(client) => {
                             let chain = PriorityDecisionClient::new(
                                 client,
-                                cfg.scorer.models.clone(),
+                                models,
                                 cfg.scorer.max_chain_attempts,
                             );
                             Some(DecisionsApiScorer::new(
                                 chain,
                                 cfg.scorer.clone(),
+                                primary_model,
                                 cfg.verify.min_speed_bytes_per_sec,
                                 db.clone(),
                             ))
@@ -582,10 +577,24 @@ impl ResilientScorer {
                         }
                     }
                 }
-                None => {
+                (None, _, _) => {
+                    tracing::warn!(
+                        env_var = %cfg.scorer.base_url_env,
+                        "scorer.mode=decisions but base_url is not configured; falling back to rules"
+                    );
+                    None
+                }
+                (_, None, _) => {
                     tracing::warn!(
                         env_var = %cfg.scorer.api_key_env,
                         "scorer.mode=decisions but API key env is missing; falling back to rules"
+                    );
+                    None
+                }
+                (_, _, None) => {
+                    tracing::warn!(
+                        env_var = %cfg.scorer.model_env,
+                        "scorer.mode=decisions but no Decision model is configured; falling back to rules"
                     );
                     None
                 }

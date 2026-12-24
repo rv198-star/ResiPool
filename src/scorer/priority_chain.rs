@@ -32,8 +32,8 @@ impl PriorityDecisionClient {
         }
     }
 
-    /// Dispatches one canonical DecisionRequest across the ordered model chain
-    /// (e.g. gemini-decision/gemini-decision-2 -> gpt-6-luna -> typesafe/jev-latest).
+    /// Dispatches one canonical DecisionRequest to the configured primary model
+    /// (and any optional fallback models).
     /// Fails over ONLY on transport/timeout/transient HTTP statuses; 4xx schema/auth errors fail closed.
     pub async fn decide(
         &self,
