@@ -1,0 +1,20 @@
+{
+  "listen": "127.0.0.1:18090",
+  "urnet_bin": "/usr/local/bin/urnet-socks",
+  "api_base": "https://api.bringyour.com",
+  "port_min": 19001,
+  "port_max": 19099,
+  "start_timeout_secs": 25,
+  "lanes": [
+    {
+      "lane_id": "lane-1",
+      "cred_file": "/opt/resipool/lanes/lane-1.json",
+      "control_proxy": ""
+    },
+    {
+      "lane_id": "lane-2",
+      "cred_file": "/opt/resipool/lanes/lane-2.json",
+      "control_proxy": "http://127.0.0.1:7890"
+    }
+  ]
+}

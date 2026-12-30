@@ -1,0 +1,14 @@
+[Unit]
+Description=URnetwork local SOCKS5/HTTP-CONNECT bridge manager
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/urnet-manager /opt/urnet-manager/config.json
+Restart=always
+RestartSec=3
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

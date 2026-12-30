@@ -32,3 +32,4 @@ docker compose up -d --build
 
 - [PRD + ADR v0.5](docs/PRD-ADR.md)
 - [技术架构与数据库设计 v0.5](docs/DESIGN.md)
+- [urnet-manager 本地桥接（绕开 Hosted Proxy 收费限制）](bridge/urnet-manager/README.md)
